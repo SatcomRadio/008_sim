@@ -12,8 +12,14 @@
     <p>
       <label for="image">Raw BIN image</label>
       <input id="image" type="file" accept=".bin,application/octet-stream">
+      <label for="engine">Engine</label>
+      <select id="engine">
+        <option value="reference">Reference</option>
+        <option value="wasm">Wasm</option>
+      </select>
       <button id="run" type="button">Run</button>
     </p>
+    <p id="engine-status" role="status" aria-live="polite">Engine: Reference</p>
     <pre id="result" role="status" aria-live="polite"></pre>
   </main>
   <script type="module" src="./app.mjs"></script>

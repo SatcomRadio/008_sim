@@ -1,0 +1,6 @@
+CSKY_QEMU_URL=https://github.com/awkaplan/csky-qemu.git
+CSKY_QEMU_COMMIT=74ec08fbc9f894fc43e766cdafc0d3483dbe54e5
+QEMU_URL=https://gitlab.com/qemu-project/qemu.git
+QEMU_COMMIT=022aa313628fd74154d21de13d7bd66db46c044e
+QEMU_WASM_REFERENCE_URL=https://github.com/ktock/qemu-wasm.git
+QEMU_WASM_REFERENCE_COMMIT=0ef7b4e2814b231705d8371dd7997f5b72e70baf

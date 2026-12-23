@@ -1,0 +1,74 @@
+diff --git a/hw/csky/meson.build b/hw/csky/meson.build
+--- a/hw/csky/meson.build
++++ b/hw/csky/meson.build
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ csky_ss = ss.source_set()
+ csky_ss.add(files('boot.c'))
+-csky_ss.add(when: 'CONFIG_SMARTL', if_true: files('smartl.c'))
++csky_ss.add(when: 'CONFIG_SMARTL', if_true: files('smartl.c', 'm01b-fixture.c'))
+ 
+ hw_arch += {'csky': csky_ss}
+diff --git a/hw/csky/m01b-fixture.c b/hw/csky/m01b-fixture.c
+new file mode 100644
+--- /dev/null
++++ b/hw/csky/m01b-fixture.c
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "hw/core/boards.h"
++#include "hw/core/cpu.h"
++#include "hw/core/loader.h"
++#include "system/address-spaces.h"
++#include "system/reset.h"
++#include "target/csky/cpu.h"
++#include "m01b-board.h"
++
++typedef struct M01bFixture {
++    MemoryRegion image;
++    MemoryRegion ram;
++    CPUState *cpu;
++} M01bFixture;
++
++static void m01b_reset(void *opaque)
++{
++    M01bFixture *fixture = opaque;
++
++    memset(memory_region_get_ram_ptr(&fixture->ram), 0, M01B_RAM_SIZE);
++    cpu_set_pc(fixture->cpu, M01B_RESET_PC);
++}
++
++static void m01b_init(MachineState *machine)
++{
++    M01bFixture *fixture = g_new0(M01bFixture, 1);
++    Object *cpu = object_new(machine->cpu_type);
++    MemoryRegion *sysmem = get_system_memory();
++
++    object_property_set_bool(cpu, "realized", true, &error_fatal);
++    fixture->cpu = CPU(cpu);
++    memory_region_init_ram(&fixture->image, NULL, "m01b.image", M01B_IMAGE_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, M01B_IMAGE_ADDRESS, &fixture->image);
++    memory_region_init_ram(&fixture->ram, NULL, "m01b.ram", M01B_RAM_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, M01B_RAM_ADDRESS, &fixture->ram);
++    if (!machine->kernel_filename ||
++        load_image_targphys(machine->kernel_filename, M01B_IMAGE_ADDRESS,
++                            M01B_IMAGE_SIZE, NULL) <= 0) {
++        error_report("m01b-fixture requires a nonempty raw -kernel image");
++        exit(EXIT_FAILURE);
++    }
++    qemu_register_reset(m01b_reset, fixture);
++}
++
++static void m01b_machine_options(MachineClass *mc)
++{
++    mc->desc = "M01b C-SKY parity fixture";
++    mc->init = m01b_init;
++    mc->max_cpus = 1;
++    mc->default_cpu_type = CSKY_CPU_TYPE_NAME(M01B_CPU);
++}
++
++DEFINE_MACHINE(M01B_MACHINE, m01b_machine_options)

@@ -1,0 +1,123 @@
+diff --git a/hw/csky/m01b-fixture.c b/hw/csky/m01b-fixture.c
+--- a/hw/csky/m01b-fixture.c
++++ b/hw/csky/m01b-fixture.c
+@@ -9,13 +9,85 @@
+ #include "system/reset.h"
+ #include "target/csky/cpu.h"
+ #include "m01b-board.h"
++#ifdef __EMSCRIPTEN__
++#include "accel/tcg/tcg-accel-ops.h"
++#include "qemu/main-loop.h"
++#include "system/runstate.h"
++#endif
+ 
+ typedef struct M01bFixture {
+     MemoryRegion image;
+     MemoryRegion ram;
+     CPUState *cpu;
++#ifdef __EMSCRIPTEN__
++    size_t image_len;
++#endif
+ } M01bFixture;
+ 
++#ifdef __EMSCRIPTEN__
++typedef struct M01bRun {
++    unsigned budget;
++    unsigned steps;
++    bool failed;
++} M01bRun;
++
++static void m01b_wasm_step(CPUState *cpu, run_on_cpu_data data)
++{
++    M01bRun *run = data.host_ptr;
++
++    /* Consume the synchronous work-item wake before executing the guest. */
++    qatomic_set(&cpu->exit_request, false);
++    cpu_single_step(cpu, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
++    while (run->steps < run->budget) {
++        int status;
++
++        bql_unlock();
++        status = tcg_cpu_exec(cpu);
++        bql_lock();
++        if (status != EXCP_DEBUG) {
++            run->failed = true;
++            break;
++        }
++        run->steps++;
++    }
++    cpu_single_step(cpu, 0);
++}
++
++static void m01b_wasm_run(void *opaque)
++{
++    M01bFixture *fixture = opaque;
++    M01bRun run = { 0 };
++    g_autofree char *budget = NULL;
++    uint64_t requested;
++    uint32_t pc;
++    uint32_t value;
++
++    if (!g_file_get_contents("/m01b-budget", &budget, NULL, NULL) ||
++        !g_ascii_string_to_unsigned(budget, 10, 0, UINT32_MAX, &requested,
++                                    NULL)) {
++        error_report("invalid M01b guest instruction budget");
++        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
++        return;
++    }
++    run.budget = requested;
++    run_on_cpu(fixture->cpu, m01b_wasm_step, RUN_ON_CPU_HOST_PTR(&run));
++    pc = CSKY_CPU(fixture->cpu)->env.pc;
++    if (run.failed || pc < M01B_IMAGE_ADDRESS ||
++        pc - M01B_IMAGE_ADDRESS >= fixture->image_len) {
++        error_report("M01b guest did not complete the requested steps");
++        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
++        return;
++    }
++    value = ldl_le_p((uint8_t *)memory_region_get_ram_ptr(&fixture->ram) +
++                    M01B_OBSERVATION_ADDRESS - M01B_RAM_ADDRESS);
++    printf("M01B {\"reason\":\"budget\",\"steps\":%u,\"pc\":%u,"
++           "\"address\":%u,\"value\":%u}\n", run.steps, pc,
++           M01B_OBSERVATION_ADDRESS, value);
++    fflush(stdout);
++    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
++}
++#endif
++
+ static void m01b_reset(void *opaque)
+ {
+     M01bFixture *fixture = opaque;
+@@ -29,6 +101,7 @@
+     M01bFixture *fixture = g_new0(M01bFixture, 1);
+     Object *cpu = object_new(machine->cpu_type);
+     MemoryRegion *sysmem = get_system_memory();
++    ssize_t image_len = -1;
+ 
+     object_property_set_bool(cpu, "realized", true, &error_fatal);
+     fixture->cpu = CPU(cpu);
+@@ -38,13 +111,22 @@
+     memory_region_init_ram(&fixture->ram, NULL, "m01b.ram", M01B_RAM_SIZE,
+                            &error_fatal);
+     memory_region_add_subregion(sysmem, M01B_RAM_ADDRESS, &fixture->ram);
+-    if (!machine->kernel_filename ||
+-        load_image_targphys(machine->kernel_filename, M01B_IMAGE_ADDRESS,
+-                            M01B_IMAGE_SIZE, NULL) <= 0) {
++    if (machine->kernel_filename) {
++        image_len = load_image_targphys(machine->kernel_filename,
++                                        M01B_IMAGE_ADDRESS,
++                                        M01B_IMAGE_SIZE, NULL);
++    }
++    if (image_len <= 0) {
+         error_report("m01b-fixture requires a nonempty raw -kernel image");
+         exit(EXIT_FAILURE);
+     }
++#ifdef __EMSCRIPTEN__
++    fixture->image_len = image_len;
++#endif
+     qemu_register_reset(m01b_reset, fixture);
++#ifdef __EMSCRIPTEN__
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), m01b_wasm_run, fixture);
++#endif
+ }
+ 
+ static void m01b_machine_options(MachineClass *mc)
