@@ -14,7 +14,7 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/hw/csky/m02-uv008.c
-@@ -0,0 +1,1138 @@
+@@ -0,0 +1,1148 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#include "qemu/osdep.h"
 +#include "qapi/error.h"
@@ -104,6 +104,7 @@ index 0000000..0000000
 +    uint32_t button_mask;
 +#ifdef __EMSCRIPTEN__
 +    QEMUTimer *ui_timer;
++    unsigned ui_tick;
 +    uint32_t lcd_last_flushed_pixels;
 +    uint32_t lcd_frame_seq;
 +#endif
@@ -204,8 +205,14 @@ index 0000000..0000000
 +static MemTxResult uv008_watchdog_read(void *opaque, hwaddr addr, uint64_t *data,
 +                                      unsigned size, MemTxAttrs attrs)
 +{
-+    fprintf(stderr, "UV008 unexpected watchdog read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
-+    return MEMTX_ERROR;
++    M02Uv008 *s = opaque;
++
++    if (size != 4 || (addr != 0 && addr != 4 && addr != 8 && addr != 0x10 && addr != 0x14)) {
++        fprintf(stderr, "UV008 unexpected watchdog read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
++        return MEMTX_ERROR;
++    }
++    *data = s->watchdog_reg[addr / 4];
++    return MEMTX_OK;
 +}
 +
 +static const MemoryRegionOps uv008_watchdog_ops = {
@@ -851,8 +858,8 @@ index 0000000..0000000
 +
 +
 +#ifdef __EMSCRIPTEN__
-+#define UV008_SYSTICK_NS 10000000LL
-+#define UV008_UI_NS 100000000LL
++#define UV008_SYSTICK_NS 2000000LL
++#define UV008_UI_NS 25000000LL
 +#else
 +#define UV008_SYSTICK_NS 1000000LL
 +#define UV008_UI_NS 30000000LL
@@ -977,6 +984,7 @@ index 0000000..0000000
 +    M02Uv008 *s = opaque;
 +    g_autofree gchar *buf = NULL;
 +
++    s->ui_tick++;
 +    if (g_file_get_contents("/uv008-input", &buf, NULL, NULL)) {
 +        unsigned km = 0;
 +        unsigned bm = 0;
@@ -986,7 +994,8 @@ index 0000000..0000000
 +            s->button_mask = bm;
 +        }
 +    }
-+    if (s->lcd_on && s->lcd_pixels_written != s->lcd_last_flushed_pixels) {
++    if ((s->ui_tick & 1) == 0 && s->lcd_on &&
++        s->lcd_pixels_written != s->lcd_last_flushed_pixels) {
 +        FILE *fp = fopen("/uv008-fb.bin", "wb");
 +
 +        if (fp) {
@@ -1066,6 +1075,7 @@ index 0000000..0000000
 +    fixture->key_matrix_mask = 0;
 +    fixture->button_mask = 0;
 +#ifdef __EMSCRIPTEN__
++    fixture->ui_tick = 0;
 +    fixture->lcd_last_flushed_pixels = 0;
 +    fixture->lcd_frame_seq = 0;
 +    if (fixture->ui_timer) {
