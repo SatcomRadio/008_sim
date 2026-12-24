@@ -19,6 +19,10 @@
   <h1>OpenDMR UV008 M02</h1>
   <p>Select the firmware image locally. No firmware file is bundled with or uploaded by this page.</p>
   <input id="image" type="file" accept=".bin,application/octet-stream">
+  <label>Engine <select id="engine">
+    <option value="native">Native QEMU (real-time)</option>
+    <option value="wasm">Wasm (in-browser)</option>
+  </select></label>
   <button id="boot" type="button">Boot from reset</button>
   <button id="reset" type="button" disabled>Reset</button>
   <p id="status" role="status" aria-live="polite">idle</p>

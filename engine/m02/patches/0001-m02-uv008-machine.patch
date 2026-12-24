@@ -14,7 +14,7 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/hw/csky/m02-uv008.c
-@@ -0,0 +1,1148 @@
+@@ -0,0 +1,1174 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#include "qemu/osdep.h"
 +#include "qapi/error.h"
@@ -102,12 +102,12 @@ index 0000000..0000000
 +    uint32_t watchdog_reg[0x18 / 4];
 +    uint32_t key_matrix_mask;
 +    uint32_t button_mask;
-+#ifdef __EMSCRIPTEN__
 +    QEMUTimer *ui_timer;
++    const char *ui_input_path;
++    const char *ui_fb_path;
 +    unsigned ui_tick;
 +    uint32_t lcd_last_flushed_pixels;
 +    uint32_t lcd_frame_seq;
-+#endif
 +    CPUState *cpu;
 +} M02Uv008;
 +
@@ -862,7 +862,7 @@ index 0000000..0000000
 +#define UV008_UI_NS 25000000LL
 +#else
 +#define UV008_SYSTICK_NS 1000000LL
-+#define UV008_UI_NS 30000000LL
++#define UV008_UI_NS 10000000LL
 +#endif
 +
 +#define UV008_TIMER_BASE 0x14000000
@@ -978,14 +978,15 @@ index 0000000..0000000
 +    .impl = { .min_access_size = 4, .max_access_size = 4 },
 +};
 +
-+#ifdef __EMSCRIPTEN__
 +static void uv008_ui_timer_cb(void *opaque)
 +{
 +    M02Uv008 *s = opaque;
 +    g_autofree gchar *buf = NULL;
++    bool flush_due = true;
 +
 +    s->ui_tick++;
-+    if (g_file_get_contents("/uv008-input", &buf, NULL, NULL)) {
++    if (s->ui_input_path &&
++        g_file_get_contents(s->ui_input_path, &buf, NULL, NULL)) {
 +        unsigned km = 0;
 +        unsigned bm = 0;
 +
@@ -994,24 +995,44 @@ index 0000000..0000000
 +            s->button_mask = bm;
 +        }
 +    }
-+    if ((s->ui_tick & 1) == 0 && s->lcd_on &&
++#ifdef __EMSCRIPTEN__
++    flush_due = (s->ui_tick & 1) == 0;
++#endif
++    if (flush_due && s->ui_fb_path && s->lcd_on &&
 +        s->lcd_pixels_written != s->lcd_last_flushed_pixels) {
-+        FILE *fp = fopen("/uv008-fb.bin", "wb");
++        bool written = false;
++#ifdef __EMSCRIPTEN__
++        FILE *fp = fopen(s->ui_fb_path, "wb");
 +
 +        if (fp) {
-+            fwrite(s->lcd_fb, 1, sizeof(s->lcd_fb), fp);
++            written = fwrite(s->lcd_fb, 1, sizeof(s->lcd_fb), fp) == sizeof(s->lcd_fb);
 +            fclose(fp);
 +        }
-+        s->lcd_last_flushed_pixels = s->lcd_pixels_written;
-+        s->lcd_frame_seq++;
-+        printf("UV008_FRAME %u %u %u\n", s->lcd_frame_seq,
-+               s->lcd_pixels_written, s->lcd_nonzero_pixels);
-+        fflush(stdout);
++#else
++        g_autofree gchar *tmp_path = g_strdup_printf("%s.tmp", s->ui_fb_path);
++        FILE *fp = fopen(tmp_path, "wb");
++
++        if (fp) {
++            written = fwrite(s->lcd_fb, 1, sizeof(s->lcd_fb), fp) == sizeof(s->lcd_fb);
++            if (fclose(fp) != 0) {
++                written = false;
++            }
++            if (written && rename(tmp_path, s->ui_fb_path) != 0) {
++                written = false;
++            }
++        }
++#endif
++        if (written) {
++            s->lcd_last_flushed_pixels = s->lcd_pixels_written;
++            s->lcd_frame_seq++;
++            printf("UV008_FRAME %u %u %u\n", s->lcd_frame_seq,
++                   s->lcd_pixels_written, s->lcd_nonzero_pixels);
++            fflush(stdout);
++        }
 +    }
 +    timer_mod(s->ui_timer,
 +              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UV008_UI_NS);
 +}
-+#endif
 +
 +static void m02_reset(void *opaque)
 +{
@@ -1074,7 +1095,6 @@ index 0000000..0000000
 +    memset(fixture->timer_intstat, 0, sizeof(fixture->timer_intstat));
 +    fixture->key_matrix_mask = 0;
 +    fixture->button_mask = 0;
-+#ifdef __EMSCRIPTEN__
 +    fixture->ui_tick = 0;
 +    fixture->lcd_last_flushed_pixels = 0;
 +    fixture->lcd_frame_seq = 0;
@@ -1082,7 +1102,6 @@ index 0000000..0000000
 +        timer_mod(fixture->ui_timer,
 +                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UV008_UI_NS);
 +    }
-+#endif
 +    cpu_set_pc(fixture->cpu, M02_UV008_RESET_PC);
 +}
 +
@@ -1140,8 +1159,15 @@ index 0000000..0000000
 +                          "m02.uv008.timer", 0x100);
 +    memory_region_add_subregion(sysmem, UV008_TIMER_BASE, &fixture->timer);
 +#ifdef __EMSCRIPTEN__
-+    fixture->ui_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_ui_timer_cb, fixture);
++    fixture->ui_input_path = "/uv008-input";
++    fixture->ui_fb_path = "/uv008-fb.bin";
++#else
++    fixture->ui_input_path = getenv("UV008_INPUT_PATH");
++    fixture->ui_fb_path = getenv("UV008_FB_BIN_PATH");
 +#endif
++    if (fixture->ui_input_path || fixture->ui_fb_path) {
++        fixture->ui_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_ui_timer_cb, fixture);
++    }
 +    if (machine->kernel_filename) {
 +        image_len = load_image_targphys(machine->kernel_filename,
 +                                        M02_UV008_IMAGE_ADDRESS,

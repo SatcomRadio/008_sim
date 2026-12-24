@@ -12,7 +12,7 @@ if [ ! -f build.ninja ]; then
     emconfigure "$work/qemu/configure" --static --cpu=wasm64 --wasm64-32bit-address-limit \
         --target-list=cskyv2-softmmu --without-default-features --enable-system \
         --disable-tools --disable-docs --enable-tcg-interpreter --cross-prefix= \
-        --enable-fdt=internal
+        --enable-fdt=internal --disable-debug-info --disable-qom-cast-debug
 fi
 emmake ninja qemu-system-cskyv2.js
 printf '%s\n' '{"type":"module"}' > package.json

@@ -1,6 +1,7 @@
-import { createUv008Session } from '/engine/m02/bridge.mjs';
+import { createUv008NativeSession, createUv008Session } from '/engine/m02/bridge.mjs';
 
 const imageInput = document.querySelector('#image');
+const engineSelect = document.querySelector('#engine');
 const bootButton = document.querySelector('#boot');
 const resetButton = document.querySelector('#reset');
 const statusNode = document.querySelector('#status');
@@ -50,23 +51,75 @@ function renderFrame(frame) {
   updateMetrics();
 }
 
-const session = createUv008Session({
-  onFrame: renderFrame,
-  onStatus(message) {
-    statusNode.textContent = message;
-  },
-  onError(message) {
-    statusNode.textContent = `error: ${message}`;
-  },
-});
-
-if (!globalThis.crossOriginIsolated) {
-  statusNode.textContent = 'error: crossOriginIsolated is false — serve with scripts/serve-m01b.py (COOP/COEP headers required for Wasm threads)';
+function resetMetrics() {
+  metrics.frames = 0;
+  metrics.pixels = 0;
+  metrics.nonzero = 0;
+  metrics.fbHash = '00000000';
+  updateMetrics();
 }
 
+let session = null;
+
+function engineKind() {
+  return engineSelect.value === 'native' ? 'native' : 'wasm';
+}
+
+function createSession(kind) {
+  const callbacks = {
+    onFrame: renderFrame,
+    onStatus(message) {
+      statusNode.textContent = message;
+    },
+    onError(message) {
+      statusNode.textContent = `error: ${message}`;
+    },
+  };
+  return kind === 'native' ? createUv008NativeSession(callbacks) : createUv008Session(callbacks);
+}
+
+function replaceSession(kind = engineKind()) {
+  if (session) {
+    session.destroy();
+  }
+  session = createSession(kind);
+  resetMetrics();
+  resetButton.disabled = true;
+}
+
+function selectedEngineIsUsable() {
+  return engineKind() === 'native' || globalThis.crossOriginIsolated;
+}
+
+async function configureEngines() {
+  let nativeAvailable = false;
+  try {
+    const response = await fetch('/api/m02/capabilities');
+    const capabilities = await response.json();
+    nativeAvailable = capabilities.native === true;
+  } catch {
+    nativeAvailable = false;
+  }
+  const nativeOption = engineSelect.querySelector('option[value="native"]');
+  nativeOption.disabled = !nativeAvailable;
+  engineSelect.value = nativeAvailable ? 'native' : 'wasm';
+  replaceSession(engineSelect.value);
+  if (!nativeAvailable && !globalThis.crossOriginIsolated) {
+    statusNode.textContent = 'error: native engine unavailable and crossOriginIsolated is false — serve with scripts/serve-m01b.py';
+  } else {
+    statusNode.textContent = `engine: ${engineSelect.value}`;
+  }
+}
+
+engineSelect.addEventListener('change', () => {
+  replaceSession();
+  statusNode.textContent = `engine: ${engineKind()}`;
+});
+
 bootButton.addEventListener('click', async () => {
-  if (!globalThis.crossOriginIsolated) {
-    statusNode.textContent = 'error: crossOriginIsolated is false — serve with scripts/serve-m01b.py (COOP/COEP headers required)';
+  await engineReady;
+  if (!selectedEngineIsUsable()) {
+    statusNode.textContent = 'error: crossOriginIsolated is false — serve with scripts/serve-m01b.py (COOP/COEP headers required for Wasm)';
     return;
   }
   const file = imageInput.files?.[0];
@@ -75,16 +128,13 @@ bootButton.addEventListener('click', async () => {
     return;
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
+  resetMetrics();
   session.boot(bytes);
   resetButton.disabled = false;
   statusNode.textContent = 'boot requested';
 });
 resetButton.addEventListener('click', () => {
-  metrics.frames = 0;
-  metrics.pixels = 0;
-  metrics.nonzero = 0;
-  metrics.fbHash = '00000000';
-  updateMetrics();
+  resetMetrics();
   session.reset();
 });
 
@@ -93,7 +143,7 @@ let buttonMask = 0;
 const active = new Set();
 
 function sendInput() {
-  session.setInput(keyMask, buttonMask);
+  session?.setInput(keyMask, buttonMask);
 }
 
 function press(control) {
@@ -143,3 +193,4 @@ for (const control of document.querySelectorAll('[data-matrix], [data-button]'))
 }
 
 updateMetrics();
+const engineReady = configureEngines();
