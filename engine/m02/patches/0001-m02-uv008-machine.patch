@@ -1,0 +1,1155 @@
+diff --git a/hw/csky/meson.build b/hw/csky/meson.build
+--- a/hw/csky/meson.build
++++ b/hw/csky/meson.build
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ csky_ss = ss.source_set()
+ csky_ss.add(files('boot.c'))
+-csky_ss.add(when: 'CONFIG_SMARTL', if_true: files('smartl.c'))
++csky_ss.add(when: 'CONFIG_SMARTL', if_true: files('smartl.c', 'm02-uv008.c'))
+ 
+ hw_arch += {'csky': csky_ss}
+diff --git a/hw/csky/m02-uv008.c b/hw/csky/m02-uv008.c
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/hw/csky/m02-uv008.c
+@@ -0,0 +1,1138 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "hw/core/boards.h"
++#include "hw/core/cpu.h"
++#include "hw/core/loader.h"
++#include "system/address-spaces.h"
++#include "system/reset.h"
++#include "target/csky/cpu.h"
++
++#define M02_UV008_MACHINE "uv008-m02"
++#define M02_UV008_CPU "ck803efr1"
++#define M02_UV008_IMAGE_ADDRESS 0x03001000
++#define M02_UV008_IMAGE_SIZE 0x00400000
++#define M02_UV008_RESET_PC 0x03001000
++#define M02_UV008_RAM_ADDRESS 0x00010000
++#define M02_UV008_RAM_SIZE 0x00050000
++
++typedef struct M02Uv008 M02Uv008;
++typedef struct Uv008GpioBank {
++    M02Uv008 *s;
++    unsigned bank;
++} Uv008GpioBank;
++
++typedef struct M02Uv008 {
++    MemoryRegion image;
++    MemoryRegion ram;
++    MemoryRegion aux_ram;
++    MemoryRegion cache;
++    uint32_t cache_control;
++    uint32_t cache_region[4];
++    MemoryRegion watchdog;
++    MemoryRegion clock;
++    bool watchdog_unlocked;
++    uint32_t watchdog_load_hi;
++    uint32_t watchdog_load_lo;
++    uint32_t clock_reg[0x60 / 4];
++    unsigned pll_pending;
++    unsigned pll_reads;
++    uint32_t pll_status;
++    MemoryRegion gpio[3];
++    uint32_t gpio_reg[3][0x54 / 4];
++    Uv008GpioBank gpio_bank[3];
++    bool lcd_active;
++    bool lcd_on;
++    uint8_t lcd_shift;
++    uint8_t lcd_bits;
++    uint8_t lcd_cmd;
++    uint8_t lcd_madctl;
++    uint8_t lcd_arg[4];
++    unsigned lcd_arg_pos;
++    uint16_t lcd_col_start, lcd_col_end, lcd_col;
++    uint16_t lcd_row_start, lcd_row_end, lcd_row;
++    bool lcd_pixel_hi_valid;
++    uint8_t lcd_pixel_hi;
++    uint32_t lcd_pixels_written;
++    uint16_t lcd_fb[160 * 128];
++    MemoryRegion pwm;
++    uint32_t pwm_reg[4];
++    MemoryRegion adc;
++    uint32_t adc_intr;
++    uint32_t adc_channel;
++    uint32_t adc_status;
++    unsigned adc_busy_reads;
++    MemoryRegion spi0;
++    uint32_t spi0_reg[0x64 / 4];
++    uint8_t spi0_rx;
++    uint8_t *flash_data;
++    uint8_t flash_cmd;
++    uint32_t flash_pos;
++    uint32_t flash_addr;
++    bool flash_wel;
++    MemoryRegion pic;
++    uint32_t pic_reg[0x6c / 4];
++    MemoryRegion timer;
++    uint32_t timer_load[4];
++    uint32_t timer_ctrl[4];
++    uint32_t timer_intstat[4];
++    QEMUTimer *systick_timer;
++    uint32_t pic_pending_lo;
++    uint32_t pic_pending_hi;
++    uint32_t lcd_nonzero_pixels;
++    uint32_t watchdog_reg[0x18 / 4];
++    uint32_t key_matrix_mask;
++    uint32_t button_mask;
++#ifdef __EMSCRIPTEN__
++    QEMUTimer *ui_timer;
++    uint32_t lcd_last_flushed_pixels;
++    uint32_t lcd_frame_seq;
++#endif
++    CPUState *cpu;
++} M02Uv008;
++
++#define UV008_CACHE_BASE 0xe000f000
++#define UV008_AUX_RAM_BASE 0x18000000
++#define UV008_AUX_RAM_SIZE 0x8000
++
++/* Functional emulation has no guest cache lines or cache timing to invalidate. */
++static MemTxResult uv008_cache_read(void *opaque, hwaddr addr, uint64_t *data,
++                                   unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *fixture = opaque;
++
++    if (size != 4 || addr != 0) {
++        fprintf(stderr, "UV008 unexpected cache read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
++        return MEMTX_ERROR;
++    }
++    *data = fixture->cache_control;
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_cache_write(void *opaque, hwaddr addr, uint64_t data,
++                                    unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *fixture = opaque;
++
++    if (size != 4 || (addr & 3) || addr >= 0x18 || (addr == 4 && data != 1)) {
++        fprintf(stderr, "UV008 unexpected cache write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n", (uint64_t)addr, size, data);
++        return MEMTX_ERROR;
++    }
++    if (addr == 0) {
++        fixture->cache_control = data;
++    } else if (addr >= 8) {
++        fixture->cache_region[(addr - 8) / 4] = data;
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps uv008_cache_ops = {
++    .read_with_attrs = uv008_cache_read,
++    .write_with_attrs = uv008_cache_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++#define UV008_WATCHDOG_BASE 0x14010000
++#define UV008_CLOCK_BASE 0x11000000
++#define UV008_PLL_A (1U << 31)
++#define UV008_PLL_B (1U << 30)
++
++static MemTxResult uv008_watchdog_write(void *opaque, hwaddr addr,
++                                       uint64_t data, unsigned size,
++                                       MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++    if (size != 4 || (addr != 0 && !s->watchdog_unlocked)) {
++        goto unexpected;
++    }
++    switch (addr) {
++    case 0:
++        s->watchdog_unlocked = data == 0x5ada7200;
++        s->watchdog_reg[0] = data;
++        break;
++    case 4:
++        s->watchdog_load_hi = data & 7;
++        s->watchdog_reg[addr / 4] = data;
++        break;
++    case 8:
++        s->watchdog_load_lo = data;
++        s->watchdog_reg[addr / 4] = data;
++        break;
++    case 0x10:
++        if (data != 0 && data != 1) {
++            goto unexpected;
++        }
++        s->watchdog_reg[addr / 4] = data;
++        break;
++    case 0x14:
++        if (data != 0x55aadd22) {
++            goto unexpected;
++        }
++        s->watchdog_reg[addr / 4] = data;
++        break;
++    default:
++        goto unexpected;
++    }
++    return MEMTX_OK;
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected watchdog write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n", (uint64_t)addr, size, data);
++    return MEMTX_ERROR;
++}
++
++static MemTxResult uv008_watchdog_read(void *opaque, hwaddr addr, uint64_t *data,
++                                      unsigned size, MemTxAttrs attrs)
++{
++    fprintf(stderr, "UV008 unexpected watchdog read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
++    return MEMTX_ERROR;
++}
++
++static const MemoryRegionOps uv008_watchdog_ops = {
++    .read_with_attrs = uv008_watchdog_read,
++    .write_with_attrs = uv008_watchdog_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static bool uv008_clock_offset(hwaddr addr)
++{
++    switch (addr) {
++    case 0: case 4: case 0x10: case 0x24: case 0x28:
++    case 0x2c: case 0x30: case 0x3c: case 0x5c:
++    case 0x34: case 0x38: case 0x40: case 0x44: case 0x48:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static MemTxResult uv008_clock_read(void *opaque, hwaddr addr, uint64_t *data,
++                                   unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4 || !uv008_clock_offset(addr)) {
++        fprintf(stderr, "UV008 unexpected clock read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
++        return MEMTX_ERROR;
++    }
++    if (addr == 4 && s->pll_pending && ++s->pll_reads == 2) {
++        s->pll_status |= s->pll_pending == 1 ? UV008_PLL_A : UV008_PLL_B;
++        s->pll_pending = 0;
++    }
++    *data = s->clock_reg[addr / 4];
++    if (addr == 4) {
++        *data |= s->pll_status;
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_clock_write(void *opaque, hwaddr addr, uint64_t data,
++                                    unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++    uint32_t value = data;
++
++    if (size != 4 || !uv008_clock_offset(addr)) {
++        fprintf(stderr, "UV008 unexpected clock write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n", (uint64_t)addr, size, data);
++        return MEMTX_ERROR;
++    }
++    if (addr == 4) {
++        value &= ~(UV008_PLL_A | UV008_PLL_B);
++        if ((value & 3) != 3) {
++            s->pll_status = 0;
++            s->pll_pending = 0;
++        } else if ((s->clock_reg[1] & 3) != 3) {
++            s->pll_pending = 1;
++            s->pll_reads = 0;
++        } else if (s->pll_status == UV008_PLL_A && !s->pll_pending && !(value & 0xc)) {
++            s->pll_pending = 2;
++            s->pll_reads = 0;
++        }
++    }
++    s->clock_reg[addr / 4] = value;
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps uv008_clock_ops = {
++    .read_with_attrs = uv008_clock_read,
++    .write_with_attrs = uv008_clock_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const hwaddr uv008_gpio_base[] = { 0x14020000, 0x14100000, 0x14110000 };
++
++#define UV008_LCD_W 160U
++#define UV008_LCD_H 128U
++
++static void uv008_lcd_byte(M02Uv008 *s, uint8_t byte, bool is_data)
++{
++    if (!is_data) {
++        s->lcd_cmd = byte;
++        s->lcd_arg_pos = 0;
++        s->lcd_pixel_hi_valid = false;
++        switch (byte) {
++        case 0x11:
++            break;
++        case 0x28:
++            s->lcd_on = false;
++            break;
++        case 0x29:
++            s->lcd_on = true;
++            break;
++        case 0x2c:
++            s->lcd_col = s->lcd_col_start;
++            s->lcd_row = s->lcd_row_start;
++            break;
++        default:
++            break;
++        }
++        return;
++    }
++
++    switch (s->lcd_cmd) {
++    case 0x36:
++        s->lcd_madctl = byte;
++        break;
++    case 0x2a:
++        if (s->lcd_arg_pos < 4) {
++            s->lcd_arg[s->lcd_arg_pos++] = byte;
++            if (s->lcd_arg_pos == 4) {
++                s->lcd_col_start = ((uint16_t)s->lcd_arg[0] << 8) | s->lcd_arg[1];
++                s->lcd_col_end = ((uint16_t)s->lcd_arg[2] << 8) | s->lcd_arg[3];
++                s->lcd_col = s->lcd_col_start;
++            }
++        }
++        break;
++    case 0x2b:
++        if (s->lcd_arg_pos < 4) {
++            s->lcd_arg[s->lcd_arg_pos++] = byte;
++            if (s->lcd_arg_pos == 4) {
++                s->lcd_row_start = ((uint16_t)s->lcd_arg[0] << 8) | s->lcd_arg[1];
++                s->lcd_row_end = ((uint16_t)s->lcd_arg[2] << 8) | s->lcd_arg[3];
++                s->lcd_row = s->lcd_row_start;
++            }
++        }
++        break;
++    case 0x2c:
++        if (!s->lcd_pixel_hi_valid) {
++            s->lcd_pixel_hi = byte;
++            s->lcd_pixel_hi_valid = true;
++        } else {
++            uint16_t rgb565 = ((uint16_t)s->lcd_pixel_hi << 8) | byte;
++            s->lcd_pixel_hi_valid = false;
++            if (s->lcd_col < UV008_LCD_W && s->lcd_row < UV008_LCD_H) {
++                s->lcd_fb[s->lcd_row * UV008_LCD_W + s->lcd_col] = rgb565;
++                if (rgb565 != 0) {
++                    s->lcd_nonzero_pixels++;
++                }
++            }
++            s->lcd_pixels_written++;
++            if (s->lcd_col < s->lcd_col_end) {
++                s->lcd_col++;
++            } else {
++                s->lcd_col = s->lcd_col_start;
++                if (s->lcd_row < s->lcd_row_end) {
++                    s->lcd_row++;
++                } else {
++                    s->lcd_row = s->lcd_row_start;
++                }
++            }
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
++                                   unsigned size, MemTxAttrs attrs)
++{
++    Uv008GpioBank *gb = opaque;
++    M02Uv008 *s = gb->s;
++    uint32_t *reg = s->gpio_reg[gb->bank];
++
++    if (size != 4 || (addr != 0 && addr != 4 && addr != 0x30)) {
++        fprintf(stderr, "UV008 unexpected GPIO write off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    uint32_t prev = reg[addr / 4];
++    reg[addr / 4] = data;
++    if (gb->bank == 2 && addr == 0) {
++        if (!(data & 0x04)) {
++            s->lcd_active = true;
++            s->lcd_bits = 0;
++            s->lcd_shift = 0;
++            s->lcd_on = false;
++            s->lcd_pixel_hi_valid = false;
++        } else if (!(data & 0x08)) {
++            s->lcd_active = true;
++            if (!(prev & 0x10) && (data & 0x10)) {
++                s->lcd_shift = (uint8_t)((s->lcd_shift << 1) | ((data >> 5) & 1));
++                if (++s->lcd_bits == 8) {
++                    uv008_lcd_byte(s, s->lcd_shift, (data & 0x40) != 0);
++                    s->lcd_bits = 0;
++                    s->lcd_shift = 0;
++                }
++            }
++        } else if ((data & 0x08)) {
++            s->lcd_bits = 0;
++            s->lcd_shift = 0;
++        }
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_gpio_read(void *opaque, hwaddr addr, uint64_t *data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    Uv008GpioBank *gb = opaque;
++    M02Uv008 *s = gb->s;
++    uint32_t *reg = s->gpio_reg[gb->bank];
++
++    if (size != 4) {
++        fprintf(stderr, "UV008 unexpected GPIO read off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    if (addr == 0x50) {
++        uint32_t ext = 0xffffffffU;
++
++        if (gb->bank == 1) {
++            if (s->button_mask & 0x04U) {
++                ext &= ~(1U << 7);
++            }
++            if (s->button_mask & 0x20U) {
++                ext &= ~(1U << 16);
++            }
++        } else if (gb->bank == 2) {
++            if (s->button_mask & 0x10U) { ext &= ~(1U << 18); }
++            if (s->button_mask & 0x01U) { ext &= ~(1U << 19); }
++            if (s->button_mask & 0x02U) { ext &= ~(1U << 20); }
++            if (s->button_mask & 0x08U) { ext &= ~(1U << 21); }
++            for (unsigned row = 0; row < 3; row++) {
++                if ((s->gpio_reg[1][0] & (1U << (4 + row))) == 0) {
++                    for (unsigned col = 0; col < 6; col++) {
++                        if (s->key_matrix_mask & (1U << (row * 6 + col))) {
++                            ext &= ~(1U << (17 + col));
++                        }
++                    }
++                }
++            }
++        }
++        *data = ext;
++        return MEMTX_OK;
++    }
++    if (addr != 0 && addr != 4 && addr != 0x30) {
++        fprintf(stderr, "UV008 unexpected GPIO read off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    *data = reg[addr / 4];
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps uv008_gpio_ops = {
++    .read_with_attrs = uv008_gpio_read,
++    .write_with_attrs = uv008_gpio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static MemTxResult uv008_pwm_write(void *opaque, hwaddr addr, uint64_t data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4 || (addr != 0 && addr != 8 && addr != 0xc)) {
++        fprintf(stderr, "UV008 unexpected PWM write off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    s->pwm_reg[addr / 4] = data;
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_pwm_read(void *opaque, hwaddr addr, uint64_t *data,
++                                 unsigned size, MemTxAttrs attrs)
++{
++    fprintf(stderr, "UV008 unexpected PWM read off=%#" PRIx64 "\n", (uint64_t)addr);
++    return MEMTX_ERROR;
++}
++
++static const MemoryRegionOps uv008_pwm_ops = {
++    .read_with_attrs = uv008_pwm_read,
++    .write_with_attrs = uv008_pwm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static MemTxResult uv008_adc_read(void *opaque, hwaddr addr, uint64_t *data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4) {
++        goto unexpected;
++    }
++    switch (addr) {
++    case 0x0c:
++        if (!s->adc_status) {
++            *data = 0;
++            return MEMTX_OK;
++        }
++        if (s->adc_busy_reads) {
++            --s->adc_busy_reads;
++            *data = 0;
++        } else {
++            *data = s->adc_status;
++        }
++        break;
++    case 0x18:
++        *data = 0; /* This probe expects an idle controller before conversion. */
++        break;
++    case 0x30:
++        if (!s->adc_status || s->adc_busy_reads) {
++            goto unexpected;
++        }
++        *data = 800U << 16; /* Synthetic battery input for channel 1 (bits 25:16), in ADC counts. */
++        s->adc_status = 0;
++        break;
++    default:
++        goto unexpected;
++    }
++    return MEMTX_OK;
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected ADC read off=%#" PRIx64 "\n", (uint64_t)addr);
++    return MEMTX_ERROR;
++}
++
++static MemTxResult uv008_adc_write(void *opaque, hwaddr addr, uint64_t data,
++                                   unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4) {
++        goto unexpected;
++    }
++    switch (addr) {
++    case 0:
++        if (data == 0) {
++            s->adc_status = 0;
++            s->adc_busy_reads = 0;
++        } else if (data != 2 && data != 8) {
++            goto unexpected;
++        }
++        break;
++    case 8:
++        s->adc_intr = data;
++        break;
++    case 0x14:
++        if (data != 1 || s->adc_channel != 2 || s->adc_intr != 0x10002) {
++            goto unexpected;
++        }
++        s->adc_busy_reads = 1;
++        s->adc_status = s->adc_channel;
++        break;
++    case 0x20:
++        if (data != 2 && data != 3) {
++            goto unexpected;
++        }
++        break;
++    case 0x24:
++        s->adc_channel = data;
++        break;
++    case 0x28:
++        if (data != 0xa20) {
++            goto unexpected;
++        }
++        break;
++    case 0x2c:
++        if (data != 0) {
++            goto unexpected;
++        }
++        break;
++    default:
++        goto unexpected;
++    }
++    return MEMTX_OK;
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected ADC write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n", (uint64_t)addr, size, data);
++    return MEMTX_ERROR;
++}
++
++static const MemoryRegionOps uv008_adc_ops = {
++    .read_with_attrs = uv008_adc_read,
++    .write_with_attrs = uv008_adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++#define UV008_SPI0_BASE 0x140a0000
++#define UV008_FLASH_SIZE (16U * 1024U * 1024U)
++
++static uint8_t uv008_flash_transfer(M02Uv008 *s, uint8_t tx)
++{
++    static const uint8_t jedec_id[3] = { 0xef, 0x40, 0x18 }; /* Winbond W25Q128 */
++    static const uint8_t unique_id[8] = { 0x55, 0x56, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01 };
++
++    if (s->flash_pos == 0) {
++        s->flash_cmd = tx;
++        s->flash_addr = 0;
++        s->flash_pos = 1;
++        if (tx == 0x06) {
++            s->flash_wel = true;
++        }
++        return 0xff;
++    }
++
++    switch (s->flash_cmd) {
++    case 0x9f: /* JEDEC ID */
++        if (s->flash_pos <= sizeof(jedec_id)) {
++            return jedec_id[s->flash_pos++ - 1];
++        }
++        return 0xff;
++    case 0x05: /* RDSR1: always idle */
++        s->flash_pos++;
++        return s->flash_wel ? 0x02 : 0x00;
++    case 0x03: /* READ */
++        if (s->flash_pos <= 3) {
++            s->flash_addr = (s->flash_addr << 8) | tx;
++            s->flash_pos++;
++            return 0xff;
++        } else {
++            uint8_t byte = s->flash_data[s->flash_addr & (UV008_FLASH_SIZE - 1)];
++            s->flash_addr = (s->flash_addr + 1) & (UV008_FLASH_SIZE - 1);
++            s->flash_pos++;
++            return byte;
++        }
++    case 0x4b: /* UNIQUE ID: 4 dummy bytes then 8 ID bytes */
++        if (s->flash_pos <= 4) {
++            s->flash_pos++;
++            return 0xff;
++        }
++        if (s->flash_pos <= 12) {
++            return unique_id[s->flash_pos++ - 5];
++        }
++        return 0xff;
++    case 0x20: /* 4 KiB SECTOR ERASE */
++        if (s->flash_pos <= 3) {
++            s->flash_addr = (s->flash_addr << 8) | tx;
++            if (s->flash_pos == 3 && s->flash_wel) {
++                memset(s->flash_data + (s->flash_addr & ~(0xfffU) & (UV008_FLASH_SIZE - 1)),
++                       0xff, 0x1000);
++                s->flash_wel = false;
++            }
++            s->flash_pos++;
++        }
++        return 0xff;
++    case 0x02: /* PAGE PROGRAM */
++        if (s->flash_pos <= 3) {
++            s->flash_addr = (s->flash_addr << 8) | tx;
++            s->flash_pos++;
++        } else if (s->flash_wel) {
++            uint32_t base = s->flash_addr & ~0xffU;
++            uint32_t off = (s->flash_addr + (s->flash_pos - 4)) & 0xffU;
++            s->flash_data[(base | off) & (UV008_FLASH_SIZE - 1)] &= tx;
++            s->flash_pos++;
++        }
++        return 0xff;
++    case 0x06:
++        return 0xff;
++    default:
++        fprintf(stderr, "UV008 unexpected flash cmd=%#x pos=%u tx=%#x\n",
++                s->flash_cmd, s->flash_pos, tx);
++        s->flash_pos++;
++        return 0xff;
++    }
++}
++
++static bool uv008_spi0_cfg_offset(hwaddr addr)
++{
++    switch (addr) {
++    case 0x00: case 0x04: case 0x08: case 0x10: case 0x14:
++    case 0x18: case 0x1c: case 0x2c: case 0x4c:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static MemTxResult uv008_spi0_read(void *opaque, hwaddr addr, uint64_t *data,
++                                   unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4) {
++        goto unexpected;
++    }
++    if (addr == 0x28) {
++        *data = 0x6; /* SR_TFNF | SR_TFE, not busy */
++        return MEMTX_OK;
++    }
++    if (addr == 0x60) {
++        *data = s->spi0_rx;
++        return MEMTX_OK;
++    }
++    if (uv008_spi0_cfg_offset(addr)) {
++        *data = s->spi0_reg[addr / 4];
++        return MEMTX_OK;
++    }
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected SPI0 read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
++    return MEMTX_ERROR;
++}
++
++static MemTxResult uv008_spi0_write(void *opaque, hwaddr addr, uint64_t data,
++                                    unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4) {
++        goto unexpected;
++    }
++    if (addr == 0x60) {
++        if (s->spi0_reg[0x10 / 4] & 1) {
++            s->spi0_rx = uv008_flash_transfer(s, (uint8_t)data);
++        } else {
++            s->spi0_rx = 0xff;
++        }
++        return MEMTX_OK;
++    }
++    if (!uv008_spi0_cfg_offset(addr)) {
++        goto unexpected;
++    }
++    s->spi0_reg[addr / 4] = data;
++    if (addr == 0x10 && (data & 1) == 0) {
++        if (s->flash_cmd == 0x02) {
++            s->flash_wel = false;
++        }
++        s->flash_pos = 0;
++        s->flash_cmd = 0;
++    }
++    if (addr == 0x08) {
++    }
++    return MEMTX_OK;
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected SPI0 write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n",
++            (uint64_t)addr, size, data);
++    return MEMTX_ERROR;
++}
++
++static const MemoryRegionOps uv008_spi0_ops = {
++    .read_with_attrs = uv008_spi0_read,
++    .write_with_attrs = uv008_spi0_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void uv008_pic_update(M02Uv008 *s)
++{
++    CSKYCPU *csky_cpu = CSKY_CPU(s->cpu);
++    CPUCSKYState *env = &csky_cpu->env;
++    uint32_t active_lo = s->pic_pending_lo & ~s->pic_reg[0x08 / 4];
++    uint32_t active_hi = s->pic_pending_hi & ~s->pic_reg[0x68 / 4];
++    int vec = -1;
++
++    if (active_lo) {
++        vec = 32 + ctz32(active_lo);
++    } else if (active_hi) {
++        vec = 64 + ctz32(active_hi);
++    }
++
++    if (vec >= 0) {
++        env->intc_signals.avec_b = 0;
++        env->intc_signals.vec_b = vec;
++        env->intc_signals.int_b = 1;
++        cpu_interrupt(s->cpu, CPU_INTERRUPT_HARD);
++    } else {
++        env->intc_signals.int_b = 0;
++        cpu_reset_interrupt(s->cpu, CPU_INTERRUPT_HARD);
++    }
++}
++
++static MemTxResult uv008_pic_write(void *opaque, hwaddr addr, uint64_t data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++    if (size != 4) {
++        goto unexpected;
++    }
++    switch (addr) {
++    case 0: case 4: case 0x60: case 0x64:
++        s->pic_reg[addr / 4] = data;
++        break;
++    case 8: case 0x68:
++        s->pic_reg[addr / 4] = data;
++        uv008_pic_update(s);
++        break;
++    case 0x44:
++        s->pic_pending_lo &= ~(uint32_t)data;
++        uv008_pic_update(s);
++        break;
++    case 0x48:
++        s->pic_pending_hi &= ~(uint32_t)data;
++        uv008_pic_update(s);
++        break;
++    case 0x10:
++        return MEMTX_OK;
++    default:
++        goto unexpected;
++    }
++    return MEMTX_OK;
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected PIC write off=%#" PRIx64 "\n", (uint64_t)addr);
++    return MEMTX_ERROR;
++}
++
++static MemTxResult uv008_pic_read(void *opaque, hwaddr addr, uint64_t *data,
++                                 unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4) {
++        goto unexpected;
++    }
++    switch (addr) {
++    case 0x00: case 0x04: case 0x08: case 0x60: case 0x64: case 0x68:
++        *data = s->pic_reg[addr / 4];
++        return MEMTX_OK;
++    case 0x44:
++        *data = s->pic_pending_lo;
++        return MEMTX_OK;
++    case 0x48:
++        *data = s->pic_pending_hi;
++        return MEMTX_OK;
++    default:
++        goto unexpected;
++    }
++
++unexpected:
++    fprintf(stderr, "UV008 unexpected PIC read off=%#" PRIx64 "\n", (uint64_t)addr);
++    return MEMTX_ERROR;
++}
++
++static const MemoryRegionOps uv008_pic_ops = {
++    .read_with_attrs = uv008_pic_read,
++    .write_with_attrs = uv008_pic_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++
++#ifdef __EMSCRIPTEN__
++#define UV008_SYSTICK_NS 10000000LL
++#define UV008_UI_NS 100000000LL
++#else
++#define UV008_SYSTICK_NS 1000000LL
++#define UV008_UI_NS 30000000LL
++#endif
++
++#define UV008_TIMER_BASE 0x14000000
++#define UV008_IRQ_TIMER0 1
++#define UV008_IRQ_TIMER1 2
++
++static void uv008_systick_cb(void *opaque)
++{
++    M02Uv008 *s = opaque;
++    bool active = false;
++
++    if (s->timer_ctrl[0] & 1) {
++        s->timer_intstat[0] = 1;
++        s->pic_pending_lo |= (1U << UV008_IRQ_TIMER0);
++        active = true;
++    }
++    if (s->timer_ctrl[1] & 1) {
++        s->timer_intstat[1] = 1;
++        s->pic_pending_lo |= (1U << UV008_IRQ_TIMER1);
++        active = true;
++    }
++    if (active) {
++        uv008_pic_update(s);
++        timer_mod(s->systick_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UV008_SYSTICK_NS);
++    }
++}
++
++static MemTxResult uv008_timer_read(void *opaque, hwaddr addr, uint64_t *data,
++                                    unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++    unsigned idx = addr / 0x14;
++    unsigned off = addr % 0x14;
++
++    if (size != 4 || idx >= 4) {
++        fprintf(stderr, "UV008 unexpected TIMER read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
++        return MEMTX_ERROR;
++    }
++    switch (off) {
++    case 0x00:
++        *data = s->timer_load[idx];
++        break;
++    case 0x04:
++        *data = (uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000LL);
++        break;
++    case 0x08:
++        *data = s->timer_ctrl[idx];
++        break;
++    case 0x0c: /* TIMER_EOI */
++        s->timer_intstat[idx] = 0;
++        if (idx == 0) {
++            s->pic_pending_lo &= ~(1U << UV008_IRQ_TIMER0);
++            uv008_pic_update(s);
++        } else if (idx == 1) {
++            s->pic_pending_lo &= ~(1U << UV008_IRQ_TIMER1);
++            uv008_pic_update(s);
++        }
++        *data = 0;
++        break;
++    case 0x10:
++        *data = s->timer_intstat[idx];
++        break;
++    default:
++        fprintf(stderr, "UV008 unexpected TIMER read off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_timer_write(void *opaque, hwaddr addr, uint64_t data,
++                                     unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++    unsigned idx = addr / 0x14;
++    unsigned off = addr % 0x14;
++
++    if (size != 4 || idx >= 4) {
++        fprintf(stderr, "UV008 unexpected TIMER write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n",
++                (uint64_t)addr, size, data);
++        return MEMTX_ERROR;
++    }
++    switch (off) {
++    case 0x00:
++        s->timer_load[idx] = data;
++        break;
++    case 0x08:
++        s->timer_ctrl[idx] = data;
++        if (idx == 0 || idx == 1) {
++            if ((s->timer_ctrl[0] & 1) || (s->timer_ctrl[1] & 1)) {
++                if (!timer_pending(s->systick_timer)) {
++                    timer_mod(s->systick_timer,
++                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UV008_SYSTICK_NS);
++                }
++            } else {
++                timer_del(s->systick_timer);
++            }
++        }
++        break;
++    default:
++        fprintf(stderr, "UV008 unexpected TIMER write off=%#" PRIx64 " value=%#" PRIx64 "\n",
++                (uint64_t)addr, data);
++        return MEMTX_ERROR;
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps uv008_timer_ops = {
++    .read_with_attrs = uv008_timer_read,
++    .write_with_attrs = uv008_timer_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++#ifdef __EMSCRIPTEN__
++static void uv008_ui_timer_cb(void *opaque)
++{
++    M02Uv008 *s = opaque;
++    g_autofree gchar *buf = NULL;
++
++    if (g_file_get_contents("/uv008-input", &buf, NULL, NULL)) {
++        unsigned km = 0;
++        unsigned bm = 0;
++
++        if (sscanf(buf, "%u %u", &km, &bm) == 2) {
++            s->key_matrix_mask = km;
++            s->button_mask = bm;
++        }
++    }
++    if (s->lcd_on && s->lcd_pixels_written != s->lcd_last_flushed_pixels) {
++        FILE *fp = fopen("/uv008-fb.bin", "wb");
++
++        if (fp) {
++            fwrite(s->lcd_fb, 1, sizeof(s->lcd_fb), fp);
++            fclose(fp);
++        }
++        s->lcd_last_flushed_pixels = s->lcd_pixels_written;
++        s->lcd_frame_seq++;
++        printf("UV008_FRAME %u %u %u\n", s->lcd_frame_seq,
++               s->lcd_pixels_written, s->lcd_nonzero_pixels);
++        fflush(stdout);
++    }
++    timer_mod(s->ui_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UV008_UI_NS);
++}
++#endif
++
++static void m02_reset(void *opaque)
++{
++    M02Uv008 *fixture = opaque;
++
++    memset(memory_region_get_ram_ptr(&fixture->ram), 0, M02_UV008_RAM_SIZE);
++    memset(memory_region_get_ram_ptr(&fixture->aux_ram), 0, UV008_AUX_RAM_SIZE);
++    fixture->cache_control = 0;
++    memset(fixture->cache_region, 0, sizeof(fixture->cache_region));
++    fixture->watchdog_unlocked = false;
++    fixture->watchdog_load_hi = 0;
++    fixture->watchdog_load_lo = 0;
++    memset(fixture->watchdog_reg, 0, sizeof(fixture->watchdog_reg));
++    memset(fixture->clock_reg, 0, sizeof(fixture->clock_reg));
++    fixture->pll_pending = 0;
++    fixture->pll_reads = 0;
++    fixture->pll_status = 0;
++    memset(fixture->gpio_reg, 0, sizeof(fixture->gpio_reg));
++    fixture->lcd_active = false;
++    fixture->lcd_on = false;
++    fixture->lcd_shift = 0;
++    fixture->lcd_bits = 0;
++    fixture->lcd_cmd = 0;
++    fixture->lcd_madctl = 0;
++    memset(fixture->lcd_arg, 0, sizeof(fixture->lcd_arg));
++    fixture->lcd_arg_pos = 0;
++    fixture->lcd_col_start = 0;
++    fixture->lcd_col_end = 0;
++    fixture->lcd_col = 0;
++    fixture->lcd_row_start = 0;
++    fixture->lcd_row_end = 0;
++    fixture->lcd_row = 0;
++    fixture->lcd_pixel_hi_valid = false;
++    fixture->lcd_pixel_hi = 0;
++    fixture->lcd_pixels_written = 0;
++    memset(fixture->lcd_fb, 0, sizeof(fixture->lcd_fb));
++    fixture->lcd_nonzero_pixels = 0;
++    memset(fixture->pwm_reg, 0, sizeof(fixture->pwm_reg));
++    fixture->adc_intr = 0;
++    fixture->adc_channel = 0;
++    fixture->adc_status = 0;
++    fixture->adc_busy_reads = 0;
++    memset(fixture->spi0_reg, 0, sizeof(fixture->spi0_reg));
++    fixture->spi0_rx = 0xff;
++    if (fixture->flash_data) {
++        memset(fixture->flash_data, 0xff, UV008_FLASH_SIZE);
++    }
++    fixture->flash_cmd = 0;
++    fixture->flash_pos = 0;
++    fixture->flash_addr = 0;
++    fixture->flash_wel = false;
++    memset(fixture->pic_reg, 0, sizeof(fixture->pic_reg));
++    fixture->pic_pending_lo = 0;
++    fixture->pic_pending_hi = 0;
++    if (fixture->systick_timer) {
++        timer_del(fixture->systick_timer);
++    }
++    memset(fixture->timer_load, 0, sizeof(fixture->timer_load));
++    memset(fixture->timer_ctrl, 0, sizeof(fixture->timer_ctrl));
++    memset(fixture->timer_intstat, 0, sizeof(fixture->timer_intstat));
++    fixture->key_matrix_mask = 0;
++    fixture->button_mask = 0;
++#ifdef __EMSCRIPTEN__
++    fixture->lcd_last_flushed_pixels = 0;
++    fixture->lcd_frame_seq = 0;
++    if (fixture->ui_timer) {
++        timer_mod(fixture->ui_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UV008_UI_NS);
++    }
++#endif
++    cpu_set_pc(fixture->cpu, M02_UV008_RESET_PC);
++}
++
++static void m02_init(MachineState *machine)
++{
++    M02Uv008 *fixture = g_new0(M02Uv008, 1);
++    Object *cpu = object_new(machine->cpu_type);
++    MemoryRegion *sysmem = get_system_memory();
++    ssize_t image_len = -1;
++
++    object_property_set_bool(cpu, "realized", true, &error_fatal);
++    fixture->cpu = CPU(cpu);
++    CSKY_CPU(cpu)->env.features |= ABIV2_DSP;
++    memory_region_init_ram(&fixture->image, NULL, "m02.uv008.image", M02_UV008_IMAGE_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, M02_UV008_IMAGE_ADDRESS, &fixture->image);
++    memory_region_init_ram(&fixture->ram, NULL, "m02.uv008.ram", M02_UV008_RAM_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, M02_UV008_RAM_ADDRESS, &fixture->ram);
++    memory_region_init_ram(&fixture->aux_ram, NULL, "m02.uv008.aux-ram", UV008_AUX_RAM_SIZE, &error_fatal);
++    memory_region_add_subregion(sysmem, UV008_AUX_RAM_BASE, &fixture->aux_ram);
++    memory_region_init_io(&fixture->cache, NULL, &uv008_cache_ops, fixture,
++                          "m02.uv008.cache-control", 0x18);
++    memory_region_add_subregion(sysmem, UV008_CACHE_BASE, &fixture->cache);
++    memory_region_init_io(&fixture->watchdog, NULL, &uv008_watchdog_ops,
++                          fixture, "m02.uv008.watchdog", 0x18);
++    memory_region_add_subregion(sysmem, UV008_WATCHDOG_BASE, &fixture->watchdog);
++    memory_region_init_io(&fixture->clock, NULL, &uv008_clock_ops,
++                          fixture, "m02.uv008.clock", 0x60);
++    memory_region_add_subregion(sysmem, UV008_CLOCK_BASE, &fixture->clock);
++    for (size_t bank = 0; bank < ARRAY_SIZE(uv008_gpio_base); bank++) {
++        fixture->gpio_bank[bank].s = fixture;
++        fixture->gpio_bank[bank].bank = bank;
++        memory_region_init_io(&fixture->gpio[bank], NULL, &uv008_gpio_ops,
++                              &fixture->gpio_bank[bank], "m02.uv008.gpio", 0x54);
++        memory_region_add_subregion(sysmem, uv008_gpio_base[bank],
++                                    &fixture->gpio[bank]);
++    }
++    memory_region_init_io(&fixture->pic, NULL, &uv008_pic_ops, fixture,
++                          "m02.uv008.pic", 0x6c);
++    memory_region_add_subregion(sysmem, 0x17000000, &fixture->pic);
++    memory_region_init_io(&fixture->pwm, NULL, &uv008_pwm_ops, fixture,
++                          "m02.uv008.pwm", 0x10);
++    memory_region_add_subregion(sysmem, 0x140c0000, &fixture->pwm);
++    memory_region_init_io(&fixture->adc, NULL, &uv008_adc_ops, fixture,
++                          "m02.uv008.adc", 0x34);
++    memory_region_add_subregion(sysmem, 0x140d0000, &fixture->adc);
++    fixture->flash_data = g_malloc(UV008_FLASH_SIZE);
++    memset(fixture->flash_data, 0xff, UV008_FLASH_SIZE);
++    memory_region_init_io(&fixture->spi0, NULL, &uv008_spi0_ops, fixture,
++                          "m02.uv008.spi0", 0x64);
++    memory_region_add_subregion(sysmem, UV008_SPI0_BASE, &fixture->spi0);
++    fixture->systick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_systick_cb, fixture);
++    memory_region_init_io(&fixture->timer, NULL, &uv008_timer_ops, fixture,
++                          "m02.uv008.timer", 0x100);
++    memory_region_add_subregion(sysmem, UV008_TIMER_BASE, &fixture->timer);
++#ifdef __EMSCRIPTEN__
++    fixture->ui_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_ui_timer_cb, fixture);
++#endif
++    if (machine->kernel_filename) {
++        image_len = load_image_targphys(machine->kernel_filename,
++                                        M02_UV008_IMAGE_ADDRESS,
++                                        M02_UV008_IMAGE_SIZE, NULL);
++    }
++    if (image_len <= 0) {
++        error_report("m02-uv008 requires a nonempty raw -kernel image");
++        exit(EXIT_FAILURE);
++    }
++    qemu_register_reset(m02_reset, fixture);
++}
++
++static void m02_machine_options(MachineClass *mc)
++{
++    mc->desc = "OpenDMR UV008 M02 machine";
++    mc->init = m02_init;
++    mc->max_cpus = 1;
++    mc->default_cpu_type = CSKY_CPU_TYPE_NAME(M02_UV008_CPU);
++}
++
++DEFINE_MACHINE(M02_UV008_MACHINE, m02_machine_options)

@@ -11,6 +11,10 @@ ASSETS = {
     '/engine/m01b/worker.mjs', '/build/m01b/wasm/qemu-system-cskyv2.js',
     '/build/m01b/wasm/qemu-system-cskyv2.wasm',
     '/build/m01b/wasm/qemu-system-cskyv2.worker.js',
+    '/docs/m02.html', '/docs/m02.mjs', '/engine/m02/bridge.mjs',
+    '/engine/m02/worker.mjs', '/build/m02/wasm/qemu-system-cskyv2.js',
+    '/build/m02/wasm/qemu-system-cskyv2.wasm',
+    '/build/m02/wasm/qemu-system-cskyv2.worker.js',
 }
 
 parser = argparse.ArgumentParser()
