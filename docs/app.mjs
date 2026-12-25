@@ -1,4 +1,4 @@
-import { runM01 } from '../src/m01.mjs';
+import { runM01 } from './runtime/m01/m01.mjs';
 
 const hex = (value) => '0x' + value.toString(16).padStart(8, '0');
 const input = document.getElementById('image');
@@ -26,7 +26,7 @@ button.addEventListener('click', async () => {
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
     const { address, value, reason, steps, pc } = wasm
-      ? await (await import('../src/m01b.mjs')).runM01b(bytes)
+      ? await (await import('./runtime/m01b/m01b.mjs')).runM01b(bytes)
       : runM01(bytes);
     output.textContent = `${hex(address)} = ${hex(value)}\nStop: ${reason} after ${steps} steps` +
       (wasm ? `\nPC: ${hex(pc)}` : '');

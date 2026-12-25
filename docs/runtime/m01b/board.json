@@ -1,0 +1,12 @@
+{
+  "machine": "m01b-fixture",
+  "cpu": "ck803efr1",
+  "endianness": "little",
+  "imageAddress": 50335744,
+  "imageSize": 4096,
+  "resetPc": 50335744,
+  "ramAddress": 65536,
+  "ramSize": 4096,
+  "observationAddress": 65536,
+  "defaultBudget": 16
+}

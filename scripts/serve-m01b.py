@@ -13,19 +13,13 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-ASSETS = {
-    '/docs/', '/docs/index.html', '/docs/app.mjs', '/src/m01.mjs', '/src/csky.mjs',
-    '/src/m01b.mjs', '/engine/m01b/board.json', '/engine/m01b/bridge.mjs',
-    '/engine/m01b/worker.mjs', '/build/m01b/wasm/qemu-system-cskyv2.js',
-    '/build/m01b/wasm/qemu-system-cskyv2.wasm',
-    '/build/m01b/wasm/qemu-system-cskyv2.worker.js',
-    '/docs/m02.html', '/docs/m02.mjs', '/engine/m02/bridge.mjs',
-    '/engine/m02/worker.mjs', '/build/m02/wasm/qemu-system-cskyv2.js',
-    '/build/m02/wasm/qemu-system-cskyv2.wasm',
-    '/build/m02/wasm/qemu-system-cskyv2.worker.js',
+STATIC_ASSETS = {
+    '/docs/', '/docs/index.html', '/docs/m01.html', '/docs/m02.html',
+    '/docs/m02.mjs', '/docs/app.mjs', '/docs/coi-serviceworker.js', '/docs/NOTICE.md',
 }
+RUNTIME_EXTENSIONS = {'.mjs', '.js', '.wasm', '.json'}
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--port', type=int, default=8765)
@@ -194,6 +188,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         '.js': 'text/javascript',
         '.mjs': 'text/javascript',
         '.wasm': 'application/wasm',
+        '.md': 'text/markdown; charset=utf-8',
     }
 
     def send_json(self, payload, status=200):
@@ -305,7 +300,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path == '/docs/':
             path = '/docs/index.html'
             self.path = path
-        if path not in ASSETS:
+        runtime_root = (root / 'docs' / 'runtime').resolve()
+        runtime_allowed = False
+        if path.startswith('/docs/runtime/'):
+            candidate = (root / unquote(path).lstrip('/')).resolve()
+            runtime_allowed = (
+                candidate.is_file()
+                and candidate.suffix in RUNTIME_EXTENSIONS
+                and candidate != runtime_root
+                and runtime_root in candidate.parents
+            )
+        if path not in STATIC_ASSETS and not runtime_allowed:
             self.send_error(404)
             return None
         return super().send_head()

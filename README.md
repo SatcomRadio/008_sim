@@ -1,14 +1,54 @@
 # 008_sim
 
-Zastone UV008 / Vitai emulator
+Zastone UV008 / Vitai emulator experiments.
 
-M01 is a deliberately small C-SKY CK803S fixture runner. It executes only a raw BIN image built for entry address `0x03001000`; it does not load ELF files or radio firmware, and no radio firmware is loaded or executed. The shared engine currently implements only the six demonstrated 16-bit instruction forms: `movi`, `lsli`, `st.w`, `ld.w`, `addi`, and `br`.
+M01 is a deliberately small C-SKY CK803S fixture runner. It executes only raw BIN images built for entry address `0x03001000`; it does not load ELF files or radio firmware. The shared reference engine implements only the six demonstrated 16-bit instruction forms: `movi`, `lsli`, `st.w`, `ld.w`, `addi`, and `br`. M01b and M02 add QEMU-derived engines for fixture parity and UV008 hardware emulation.
 
-The source-built fixture writes an initial word to RAM at `0x00010000`, reads it back, adds 21, writes the sum, and then loops. The variant is built from the same source with a different initial word. RAM is zero-initialized, 4 KiB at `0x00010000`, and instructions execute until the caller-supplied budget is exhausted.
+No proprietary radio firmware (`.bin`) or CPS files are bundled in this repository or in the static `docs/` site.
+
+## Execution and hosting modes
+
+### 1. Self-contained static site in `docs/`
+
+After packaging, `docs/` is a self-contained static website. `docs/index.html` always serves the latest UV008 simulator. `docs/m01.html` serves the M01/M01b fixture runner, and `docs/NOTICE.md` records source, license, patch, and toolchain provenance.
+
+Package the checked-in JavaScript modules and verified Wasm artifacts with:
+
+```sh
+sh scripts/package-docs.sh
+```
+
+The packaging step is idempotent, copies runtime files under `docs/runtime/`, rewrites only the packaged copies so the Node.js CLI continues to use `build/`, validates that rewritten imports resolve inside `docs/`, and refuses to package or retain any `.bin` file.
+
+Any static file host can serve the resulting directory. For example:
+
+```sh
+python3 -m http.server 8767 --bind 127.0.0.1 --directory docs
+```
+
+Then open `http://127.0.0.1:8767/`. The site also works from a subpath such as GitHub Pages' `/008_sim/` because application references are relative. The in-browser Wasm engine uses pthreads/shared memory and therefore needs cross-origin isolation. `docs/coi-serviceworker.js` installs a small service worker that adds COOP/COEP/CORP headers and reloads once. Browsers only permit service workers on HTTPS pages or loopback hosts such as `localhost` and `127.0.0.1`; plain HTTP on a non-loopback host cannot provide the required isolation.
+
+The static UV008 page never uploads firmware. Use its file picker to select a local firmware image. Native acceleration is automatically disabled in static mode because there is no `/api/m02/*` service.
+
+### 2. Local development server with optional Native QEMU
+
+For local development and optional real-time Native QEMU acceleration, run:
+
+```sh
+python3 scripts/serve-m01b.py --port 8765
+```
+
+Open `http://127.0.0.1:8765/`; the server redirects to `/docs/index.html`. It sends `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cache-Control: no-store`; serves only the explicit `docs/` application files and approved `docs/runtime/**` assets; never serves `.bin` firmware files; and exposes loopback-only `/api/m02/*` endpoints when `build/m02/native/qemu-system-cskyv2` is executable. When available, **Native QEMU (real-time)** is enabled and selected automatically. Otherwise the page uses the in-browser Wasm engine.
+
+The static Wasm mode works in current Firefox/Chromium-family browsers on Linux, macOS, and Windows when served with cross-origin isolation. Native QEMU is a local development convenience:
+
+- **Linux:** use the native Linux build produced by `scripts/build-m02-native.sh` with the documented host dependencies.
+- **macOS:** install the Xcode command-line tools and use Homebrew for QEMU build dependencies such as Ninja, pkg-config, GLib, pixman, libfdt, flex, and bison before adapting/running the native build in a Unix shell.
+- **Windows:** use WSL2 (recommended) or an MSYS2 environment with the corresponding C toolchain and QEMU dependencies; the Native QEMU helper assumes Unix process and filesystem semantics.
 
 ## Toolchain
 
-Builds require the already downloaded Xuantie-800 V3.10.33 / GCC 6.3.0 `csky-elfabiv2` toolchain. The expected archive is `csky-elfabiv2-tools-x86_64-minilibc-20250328.tar.gz` with SHA-256 `ad5c8564ada7fbf77acb952448b03a394d7aafb56c945b2f8698d598076a69f9`. The build script does not download or install tools.
+M01 fixture builds require the already downloaded Xuantie-800 V3.10.33 / GCC 6.3.0 `csky-elfabiv2` toolchain. The expected archive is `csky-elfabiv2-tools-x86_64-minilibc-20250328.tar.gz` with SHA-256 `ad5c8564ada7fbf77acb952448b03a394d7aafb56c945b2f8698d598076a69f9`. The build script does not download or install tools.
 
 ## Build, test, and CLI
 
@@ -16,13 +56,14 @@ Run these commands from this repository:
 
 ```sh
 CSKY_BIN="$(realpath ../../.agents/temp/m01-csky/toolchain/bin)" sh scripts/build-m01.sh
-node --test test/m01.test.mjs
-node cli.mjs build/m01/fixture.bin
-node cli.mjs build/m01/variant.bin
-python3 -m http.server 8765 --bind 127.0.0.1
+/usr/bin/node --test test/m01.test.mjs test/m01b.test.mjs test/m03-static-docs.test.mjs
+/usr/bin/node cli.mjs build/m01/fixture.bin
+/usr/bin/node cli.mjs build/m01/variant.bin
+/usr/bin/node cli.mjs --engine wasm build/m01/fixture.bin
+/usr/bin/node cli.mjs --engine wasm build/m01/variant.bin
 ```
 
-The ELF inspection emitted by the build must show a little-endian 32-bit C-SKY executable with entry `0x03001000` and an executable readable `LOAD` segment at that address. The raw BIN files are the runner inputs.
+The ELF inspection emitted by the M01 build must show a little-endian 32-bit C-SKY executable with entry `0x03001000` and an executable readable `LOAD` segment at that address. The raw BIN files are runner inputs and are not served by the web application.
 
 Expected CLI observations are JSON objects equivalent to:
 
@@ -32,114 +73,28 @@ Expected CLI observations are JSON objects equivalent to:
 
 for `fixture.bin` (`0x00000105` at `0x00010000`) and the same shape with value `53` (`0x00000035`) for `variant.bin`.
 
-The JavaScript interface is:
+The JavaScript interfaces are:
 
 ```js
-runM01(rawImageUint8Array, { maxSteps: 16 })
+import { runM01 } from './src/m01.mjs';
+import { runM01b } from './src/m01b.mjs';
+
+runM01(rawImageUint8Array, { maxSteps: 16 });
+await runM01b(rawImageUint8Array, { maxSteps: 16 });
 ```
 
-It returns `{ reason, steps, pc, address, value }`, where `reason` is `'budget'` and the remaining fields are numbers. Change `maxSteps` to supply a different instruction budget.
+Both return `{ reason, steps, pc, address, value }`; `runM01b` is asynchronous and rejects explicitly on initialization, validation, execution, or timeout failures. There is no fallback to the reference engine when Wasm is selected.
 
-## Firefox acceptance
+## M01/M01b browser fixture runner
 
-Start the static server as above, then open this URL in Firefox on Linux:
-
-```text
-http://127.0.0.1:8765/docs/
-```
-
-Select `build/m01/fixture.bin`, choose Run, and verify:
+Open `docs/m01.html` through either hosting mode. With **Reference** selected (the default), choose `build/m01/fixture.bin` and verify:
 
 ```text
 0x00010000 = 0x00000105
 Stop: budget after 16 steps
 ```
 
-Repeat in the same page with `build/m01/variant.bin` and verify:
-
-```text
-0x00010000 = 0x00000035
-Stop: budget after 16 steps
-```
-
-Reloading or rerunning starts from reset.
-
-## M01b opt-in Wasm parity engine
-
-M01b adds an experimental QEMU/TCI replacement-engine candidate. The existing JavaScript reference engine remains the default in both the CLI and web UI; the candidate is used only when explicitly selected with `--engine wasm` or the **Wasm** UI option. It executes the same raw M01 fixture images only and does not load radio firmware or expand the reference interpreter.
-
-The source pair is pinned in `engine/m01b/sources.lock` and is prepared in the ignored `build/m01b` directory. The checkout preparation step verifies the pinned csky-qemu overlay and upstream QEMU commits, reinstalls the overlay, applies the reviewable M01b patches, and generates the board header. The scripts do not install toolchains. On first configure, QEMU may fetch pinned build dependencies such as the internal dtc source.
-
-### Native and Wasm builds
-
-On a fresh checkout, fetch the two pinned source trees into the ignored build area:
-
-```sh
-. ./engine/m01b/sources.lock
-mkdir -p build/m01b
-for name in csky-qemu qemu; do
-    git init "build/m01b/$name"
-done
-git -C build/m01b/csky-qemu fetch --depth 1 "$CSKY_QEMU_URL" "$CSKY_QEMU_COMMIT"
-git -C build/m01b/csky-qemu checkout --detach FETCH_HEAD
-git -C build/m01b/qemu fetch --depth 1 "$QEMU_URL" "$QEMU_COMMIT"
-git -C build/m01b/qemu checkout --detach FETCH_HEAD
-```
-
-For the native build, use the overlay's host dependencies: a C toolchain, Ninja, pkg-config, Python with venv support, Perl, GLib, pixman, libfdt, flex, and bison. If they are already installed system-wide, run the two native commands below without the exports. This workspace uses a non-root dependency tree:
-
-```sh
-M01B_ROOT="$PWD/build/m01b/deps/root"
-export PATH="$M01B_ROOT/usr/bin:$PATH"
-export LD_LIBRARY_PATH="$M01B_ROOT/usr/lib/x86_64-linux-gnu"
-export LIBRARY_PATH="$M01B_ROOT/usr/lib/x86_64-linux-gnu"
-export CPATH="$M01B_ROOT/usr/include"
-export PKG_CONFIG_PATH="$M01B_ROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$M01B_ROOT/usr/share/pkgconfig"
-export PKG_CONFIG_SYSROOT_DIR="$M01B_ROOT"
-export PYTHONPATH="$PWD/build/m01b/deps/python-site"
-
-sh scripts/build-m01b-native.sh
-python3 scripts/check-m01b-native.py
-```
-
-Wasm builds require a prepared Emscripten SDK and wasm target sysroot matching QEMU's pinned `emsdk-wasm64-cross` recipe. The ignored local convenience file `build/m01b/wasm-toolchain/env.sh` records the environment used here; it is not generated by the tracked build scripts and is not a substitute for preparing the SDK/sysroot. Use QEMU's pinned Docker recipe or an equivalent prepared sysroot, then run:
-
-```sh
-. build/m01b/wasm-toolchain/env.sh
-sh scripts/build-m01b-wasm.sh
-```
-
-The wasm artifacts remain ignored under `build/m01b/wasm/`.
-
-### Tests, CLI, and programmatic API
-
-```sh
-/usr/bin/node --test test/m01.test.mjs test/m01b.test.mjs
-/usr/bin/node cli.mjs build/m01/fixture.bin
-/usr/bin/node cli.mjs build/m01/variant.bin
-/usr/bin/node cli.mjs --engine wasm build/m01/fixture.bin
-/usr/bin/node cli.mjs --engine wasm build/m01/variant.bin
-```
-
-The async candidate interface is:
-
-```js
-import { runM01b } from './src/m01b.mjs';
-
-const result = await runM01b(rawImageUint8Array, { maxSteps: 16 });
-```
-
-It resolves to the same `{ reason, steps, pc, address, value }` shape as `runM01`. Initialization, validation, and execution failures reject explicitly; there is no fallback to the reference engine. Host timeouts are safety guards only and never produce a budget result.
-
-### Local Firefox demo
-
-The Wasm build uses pthreads/shared memory and therefore requires cross-origin isolation. Use the local loopback-only static server, which sends `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cache-Control: no-store`, serves only the explicit application/asset allowlist, and does not serve the raw fixture files or execute an emulator service:
-
-```sh
-python3 scripts/serve-m01b.py --port 8765
-```
-
-Open `http://127.0.0.1:8765/docs/` in Firefox on Linux. With **Reference** selected, choose `build/m01/fixture.bin` and verify the original two-line M01 result. Then select **Wasm**, choose the same file, and verify:
+Then select **Wasm**, choose the same file, and verify:
 
 ```text
 Engine: Wasm
@@ -148,6 +103,28 @@ Stop: budget after 16 steps
 PC: 0x0300100e
 ```
 
-Repeat with `build/m01/variant.bin`; the value is `0x00000035` with the same PC and step count. Fixture bytes are read by the browser file picker and are not uploaded to the static server. See `engine/m01b/NOTICE.md` for source, toolchain, patch, and licensing provenance.
+Repeating with `build/m01/variant.bin` gives `0x00000035` with the same PC and step count. Fixture bytes are read only by the browser file picker.
 
-Publishing only `docs/` on GitHub Pages does not include the modules imported from `src/`. A deployment must package those modules with the page. The Wasm option also needs the built assets and a host that provides cross-origin isolation; the local demo server supplies both.
+## M02 UV008 simulator
+
+Open `docs/index.html` through either hosting mode. Select the firmware image locally; no firmware file is bundled with or uploaded by the page. The UI models the 18-key UV008 matrix plus PTT, SK1, SK2, and TOP side buttons. The rotary/volume knob is not yet modeled.
+
+In static mode the Wasm engine runs entirely in the browser. In local development mode with a native M02 executable, the Native QEMU engine streams frames and accepts input through the loopback API. Resetting either engine boots the last locally selected image again.
+
+## QEMU source builds and provenance
+
+M01b/M02 QEMU source inputs are pinned in `engine/m01b/sources.lock` and prepared in ignored `build/` directories. The checkout preparation scripts verify pinned csky-qemu and upstream QEMU commits, install the overlay, apply reviewable patches, and generate board headers. They do not install toolchains.
+
+Relevant build commands are:
+
+```sh
+sh scripts/build-m01b-native.sh
+python3 scripts/check-m01b-native.py
+sh scripts/build-m01b-wasm.sh
+sh scripts/build-m02-native.sh
+sh scripts/build-m02-wasm.sh
+```
+
+Native builds require the QEMU host dependencies described by the csky-qemu overlay. Wasm builds require a prepared Emscripten SDK and wasm target sysroot matching QEMU's pinned `emsdk-wasm64-cross` recipe. The ignored local convenience environment files under `build/` record workspace-specific paths and are not tracked inputs.
+
+See `docs/NOTICE.md` and `engine/m01b/NOTICE.md` for exact pinned commits, toolchain components, patches, GPL/LGPL provenance, and distribution obligations.

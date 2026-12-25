@@ -1,4 +1,4 @@
-import { createUv008NativeSession, createUv008Session } from '/engine/m02/bridge.mjs';
+import { createUv008NativeSession, createUv008Session } from './runtime/m02/bridge.mjs';
 
 const imageInput = document.querySelector('#image');
 const engineSelect = document.querySelector('#engine');
@@ -95,8 +95,10 @@ async function configureEngines() {
   let nativeAvailable = false;
   try {
     const response = await fetch('/api/m02/capabilities');
-    const capabilities = await response.json();
-    nativeAvailable = capabilities.native === true;
+    if (response.ok) {
+      const capabilities = await response.json();
+      nativeAvailable = capabilities.native === true;
+    }
   } catch {
     nativeAvailable = false;
   }
@@ -104,10 +106,14 @@ async function configureEngines() {
   nativeOption.disabled = !nativeAvailable;
   engineSelect.value = nativeAvailable ? 'native' : 'wasm';
   replaceSession(engineSelect.value);
-  if (!nativeAvailable && !globalThis.crossOriginIsolated) {
-    statusNode.textContent = 'error: native engine unavailable and crossOriginIsolated is false — serve with scripts/serve-m01b.py';
-  } else {
+  if (nativeAvailable) {
     statusNode.textContent = `engine: ${engineSelect.value}`;
+  } else if (globalThis.crossOriginIsolated) {
+    statusNode.textContent = 'engine: wasm (static mode)';
+  } else if ('serviceWorker' in navigator && !sessionStorage.getItem('coi-reloaded')) {
+    statusNode.textContent = 'enabling cross-origin isolation for Wasm...';
+  } else {
+    statusNode.textContent = 'error: crossOriginIsolated is false — Wasm requires HTTPS or localhost with COOP/COEP headers';
   }
 }
 
@@ -119,7 +125,7 @@ engineSelect.addEventListener('change', () => {
 bootButton.addEventListener('click', async () => {
   await engineReady;
   if (!selectedEngineIsUsable()) {
-    statusNode.textContent = 'error: crossOriginIsolated is false — serve with scripts/serve-m01b.py (COOP/COEP headers required for Wasm)';
+    statusNode.textContent = 'error: crossOriginIsolated is false — Wasm requires HTTPS or localhost with COOP/COEP headers';
     return;
   }
   const file = imageInput.files?.[0];

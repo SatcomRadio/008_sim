@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>M01 C-SKY fixture runner</title>
+</head>
+<body>
+  <main>
+    <h1>M01 C-SKY fixture runner</h1>
+    <p>Select a raw BIN image built for entry address <code>0x03001000</code>.</p>
+    <p>
+      <label for="image">Raw BIN image</label>
+      <input id="image" type="file" accept=".bin,application/octet-stream">
+      <label for="engine">Engine</label>
+      <select id="engine">
+        <option value="reference">Reference</option>
+        <option value="wasm">Wasm</option>
+      </select>
+      <button id="run" type="button">Run</button>
+    </p>
+    <p id="engine-status" role="status" aria-live="polite">Engine: Reference</p>
+    <pre id="result" role="status" aria-live="polite"></pre>
+  </main>
+  <p><a href="./index.html">UV008 simulator</a> · <a href="./NOTICE.md">License &amp; source provenance</a></p>
+  <script src="./coi-serviceworker.js"></script>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

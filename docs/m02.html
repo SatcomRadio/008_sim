@@ -2,61 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>UV008 M02 simulator</title>
-  <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem; background: #101418; color: #e8eef2; }
-    button, input { font: inherit; margin: 0.2rem; }
-    button { padding: 0.45rem 0.7rem; }
-    .controls { display: grid; grid-template-columns: repeat(6, minmax(4.2rem, auto)); gap: 0.35rem; max-width: 34rem; }
-    .side { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.7rem; }
-    .active { outline: 3px solid #63c7ff; }
-    #metrics { background: #071015; padding: 0.8rem; max-width: 44rem; white-space: pre-wrap; }
-    canvas { display: block; margin: 1rem 0; }
-  </style>
+  <meta http-equiv="refresh" content="0; url=./index.html">
+  <title>UV008 simulator</title>
 </head>
 <body>
-  <h1>OpenDMR UV008 M02</h1>
-  <p>Select the firmware image locally. No firmware file is bundled with or uploaded by this page.</p>
-  <input id="image" type="file" accept=".bin,application/octet-stream">
-  <label>Engine <select id="engine">
-    <option value="native">Native QEMU (real-time)</option>
-    <option value="wasm">Wasm (in-browser)</option>
-  </select></label>
-  <button id="boot" type="button">Boot from reset</button>
-  <button id="reset" type="button" disabled>Reset</button>
-  <p id="status" role="status" aria-live="polite">idle</p>
-  <canvas id="lcd" width="160" height="128" style="width:480px;height:384px;image-rendering:pixelated;background:#000;border:2px solid #333;"></canvas>
-  <pre id="metrics">{}</pre>
-
-  <h2>UV008 controls</h2>
-  <div class="controls">
-    <button id="key-right" data-matrix="0" type="button">RIGHT</button>
-    <button id="key-exit" data-matrix="1" type="button">EXIT / BACK</button>
-    <button id="key-3" data-matrix="2" type="button">3</button>
-    <button id="key-6" data-matrix="3" type="button">6</button>
-    <button id="key-9" data-matrix="4" type="button">9</button>
-    <button id="key-hash" data-matrix="5" type="button">#</button>
-    <button id="key-up" data-matrix="6" type="button">UP</button>
-    <button id="key-down" data-matrix="7" type="button">DOWN</button>
-    <button id="key-2" data-matrix="8" type="button">2</button>
-    <button id="key-5" data-matrix="9" type="button">5</button>
-    <button id="key-8" data-matrix="10" type="button">8</button>
-    <button id="key-0" data-matrix="11" type="button">0</button>
-    <button id="key-left" data-matrix="12" type="button">LEFT</button>
-    <button id="key-menu" data-matrix="13" type="button">MENU / OK</button>
-    <button id="key-1" data-matrix="14" type="button">1</button>
-    <button id="key-4" data-matrix="15" type="button">4</button>
-    <button id="key-7" data-matrix="16" type="button">7</button>
-    <button id="key-star" data-matrix="17" type="button">*</button>
-  </div>
-  <div class="side">
-    <button id="btn-ptt" data-button="4" type="button">PTT</button>
-    <button id="btn-sk1" data-button="1" type="button">SK1</button>
-    <button id="btn-sk2" data-button="2" type="button">SK2</button>
-    <button id="btn-top" data-button="32" type="button">TOP</button>
-  </div>
-  <p>Physical-vs-virtual mapping: the 18-key UV008 matrix plus PTT, SK1, SK2, and TOP side buttons are modeled. The rotary/volume knob is not yet modeled.</p>
-  <script type="module" src="/docs/m02.mjs"></script>
+  <p>Redirecting to <a href="./index.html">the UV008 simulator</a>.</p>
 </body>
 </html>
