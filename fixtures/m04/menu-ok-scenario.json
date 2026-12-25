@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "uv008.scenario.v1",
+  "name": "m04-menu-ok-quick-menu",
+  "initialState": {
+    "mode": "reset"
+  },
+  "seed": 0,
+  "stopTickMs": 5440,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "notes": [
+    "Boot timing is deliberately generous: native and Wasm uv008-m02 boots normally reach the interactive startup notice well before virtual tick 3000.",
+    "The first two inputs are the documented coincident-tick tie-break pair at tickMs 3000: seq 0 applies one clockwise detent and seq 1 applies one counter-clockwise detent. They are meaningful schedule events but order-independent-safe because they commute and cancel with zero elapsed virtual milliseconds before the MENU_OK press at seq 2.",
+    "The MENU_OK pulse at 3000..3120 dismisses the startup notice and reaches the VFO screen. The second pulse at 3820..3940, exactly 700 ms after the first release, opens the quick menu.",
+    "This fixture intentionally contains no framebuffer hashes and no firmware bytes; frame observations are produced by replay rather than embedded expectations."
+  ],
+  "inputs": [
+    {
+      "tickMs": 3000,
+      "seq": 0,
+      "control": "ROTARY_CW",
+      "value": 1
+    },
+    {
+      "tickMs": 3000,
+      "seq": 1,
+      "control": "ROTARY_CCW",
+      "value": 1
+    },
+    {
+      "tickMs": 3000,
+      "seq": 2,
+      "control": "MENU_OK",
+      "pressed": true
+    },
+    {
+      "tickMs": 3120,
+      "seq": 3,
+      "control": "MENU_OK",
+      "pressed": false
+    },
+    {
+      "tickMs": 3820,
+      "seq": 4,
+      "control": "MENU_OK",
+      "pressed": true
+    },
+    {
+      "tickMs": 3940,
+      "seq": 5,
+      "control": "MENU_OK",
+      "pressed": false
+    }
+  ]
+}

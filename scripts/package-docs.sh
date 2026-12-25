@@ -23,6 +23,10 @@ for file in \
     engine/m02/worker.mjs \
     build/m02/wasm/qemu-system-cskyv2.js \
     build/m02/wasm/qemu-system-cskyv2.wasm \
+    src/scenario.mjs \
+    src/session.mjs \
+    fixtures/m04/menu-ok-scenario.json \
+    fixtures/m04/rotary-scenario.json \
     docs/NOTICE.md \
     docs/coi-serviceworker.js \
     docs/index.html \
@@ -35,7 +39,7 @@ do
 done
 
 rm -rf docs/runtime
-mkdir -p docs/runtime/m01 docs/runtime/m01b/wasm docs/runtime/m02/wasm
+mkdir -p docs/runtime/m01 docs/runtime/m01b/wasm docs/runtime/m02/wasm docs/runtime/m04
 
 cp src/csky.mjs docs/runtime/m01/csky.mjs
 cp src/m01.mjs docs/runtime/m01/m01.mjs
@@ -49,8 +53,14 @@ cp engine/m02/bridge.mjs docs/runtime/m02/bridge.mjs
 cp engine/m02/worker.mjs docs/runtime/m02/worker.mjs
 cp build/m02/wasm/qemu-system-cskyv2.js docs/runtime/m02/wasm/qemu-system-cskyv2.js
 cp build/m02/wasm/qemu-system-cskyv2.wasm docs/runtime/m02/wasm/qemu-system-cskyv2.wasm
+cp src/scenario.mjs docs/runtime/m04/scenario.mjs
+cp src/session.mjs docs/runtime/m04/session.mjs
+cp fixtures/m04/menu-ok-scenario.json docs/runtime/m04/menu-ok-scenario.json
+cp fixtures/m04/rotary-scenario.json docs/runtime/m04/rotary-scenario.json
 
 python3 - <<'PY'
+import json
+import re
 from pathlib import Path
 
 replacements = {
@@ -77,6 +87,34 @@ for path in replacements:
     text = path.read_text()
     if '/build/' in text or '../engine/' in text:
         raise SystemExit(f'package-docs: rewrite did not apply cleanly in {path}')
+
+# The shared M04 modules are copied as a sibling pair, so their existing
+# same-directory import is already the packaged form. Verify that no source
+# tree, bare-package, or parent-relative import slipped through instead.
+m04_errors = []
+import_patterns = [
+    re.compile(r'\bimport\s*(?:[^()]*?\s+from\s*)?["\']([^"\']+)["\']'),
+    re.compile(r'\bimport\s*\(\s*["\']([^"\']+)["\']\s*\)'),
+]
+for path in sorted(Path('docs/runtime/m04').glob('*.mjs')):
+    text = path.read_text()
+    for pattern in import_patterns:
+        for match in pattern.finditer(text):
+            ref = match.group(1)
+            if not ref.startswith('./'):
+                m04_errors.append(f'{path}: external or non-packaged import {ref}')
+                continue
+            target = (path.parent / ref).resolve()
+            if target.parent != path.parent.resolve() or not target.is_file():
+                m04_errors.append(f'{path}: import escapes docs/runtime/m04 or is missing: {ref}')
+if m04_errors:
+    raise SystemExit('package-docs: invalid m04 module imports:\n' + '\n'.join(m04_errors))
+
+for fixture in ['menu-ok-scenario.json', 'rotary-scenario.json']:
+    path = Path('docs/runtime/m04') / fixture
+    data = json.loads(path.read_text())
+    if data.get('schemaVersion') != 'uv008.scenario.v1':
+        raise SystemExit(f'package-docs: invalid scenario schema in {path}')
 
 bins = [str(path) for path in Path('docs').rglob('*.bin')]
 if bins:

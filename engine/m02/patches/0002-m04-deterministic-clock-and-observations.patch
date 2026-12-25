@@ -1,0 +1,690 @@
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index b1b6c00..201ac0d 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -45,6 +45,8 @@
+  * is TCG-specific, and does not need to be built for other accels.
+  */
+ static bool icount_sleep = true;
++static int64_t icount_warp_expire_time = -1;
++static int icount_warp_timer_expired;
+ /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
+ #define MAX_ICOUNT_SHIFT 10
+ 
+@@ -254,6 +256,22 @@ static void icount_warp_rt(void)
+         int64_t warp_delta;
+ 
+         warp_delta = clock - timers_state.vm_clock_warp_start;
++        if (icount_enabled() == ICOUNT_PRECISE) {
++            /*
++             * Host dispatch latency must not become part of the deterministic
++             * virtual-time baseline.  Expiration of the warp timer applies
++             * exactly the virtual-time delta that sleep=off would apply.  A
++             * partial warp is discarded: accounting its host-measured length
++             * would make sleep=on depend on unrelated host scheduling noise.
++             */
++            if (qatomic_read(&icount_warp_timer_expired) &&
++                icount_warp_expire_time >= timers_state.vm_clock_warp_start) {
++                warp_delta = icount_warp_expire_time -
++                    timers_state.vm_clock_warp_start;
++            } else {
++                warp_delta = 0;
++            }
++        }
+         if (icount_enabled() == ICOUNT_ADAPTATIVE) {
+             /*
+              * In adaptive mode, do not let QEMU_CLOCK_VIRTUAL run too far
+@@ -272,6 +290,8 @@ static void icount_warp_rt(void)
+                     timers_state.qemu_icount_bias + warp_delta);
+     }
+     timers_state.vm_clock_warp_start = -1;
++    icount_warp_expire_time = -1;
++    qatomic_set(&icount_warp_timer_expired, 0);
+     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
+ 
+@@ -286,6 +306,7 @@ static void icount_timer_cb(void *opaque)
+      * No need for a checkpoint because the timer already synchronizes
+      * with CHECKPOINT_CLOCK_VIRTUAL_RT.
+      */
++    qatomic_set(&icount_warp_timer_expired, 1);
+     icount_warp_rt();
+ }
+ 
+@@ -380,6 +401,8 @@ void icount_start_warp_timer(void)
+                 || timers_state.vm_clock_warp_start > clock) {
+                 timers_state.vm_clock_warp_start = clock;
+             }
++            icount_warp_expire_time = clock + deadline;
++            qatomic_set(&icount_warp_timer_expired, 0);
+             seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                  &timers_state.vm_clock_lock);
+             timer_mod_anticipate(timers_state.icount_warp_timer,
+diff --git a/configs/meson/emscripten.txt b/configs/meson/emscripten.txt
+index 56c3976..6d0768c 100644
+--- a/configs/meson/emscripten.txt
++++ b/configs/meson/emscripten.txt
+@@ -4,8 +4,8 @@ cpp_args = ['-pthread']
+ objc_args = ['-pthread']
+ # -sPROXY_TO_PTHREAD link time flag always requires -pthread even during
+ # configuration so explicitly add the flag here.
+-c_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=2GB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS']
+-cpp_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=2GB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS']
++c_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sEXIT_RUNTIME=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=2GB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS']
++cpp_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sEXIT_RUNTIME=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=2GB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS']
+ 
+ [project options]
+ # Workaround for failure to find glib-2.0 when building idef parser,
+diff --git a/hw/csky/m02-uv008.c b/hw/csky/m02-uv008.c
+index f06018b..b6d8cf4 100644
+--- a/hw/csky/m02-uv008.c
++++ b/hw/csky/m02-uv008.c
+@@ -7,7 +7,9 @@
+ #include "hw/core/cpu.h"
+ #include "hw/core/loader.h"
+ #include "system/address-spaces.h"
++#include "system/cpus.h"
+ #include "system/reset.h"
++#include "system/runstate.h"
+ #include "target/csky/cpu.h"
+ 
+ #define M02_UV008_MACHINE "uv008-m02"
+@@ -24,6 +26,15 @@ typedef struct Uv008GpioBank {
+     unsigned bank;
+ } Uv008GpioBank;
+ 
++typedef struct Uv008ScheduleEvent {
++    int64_t tick_ms;
++    int64_t seq;
++    uint32_t key_matrix_mask;
++    uint32_t button_mask;
++    int64_t rotary_steps;
++    int64_t volume;
++} Uv008ScheduleEvent;
++
+ typedef struct M02Uv008 {
+     MemoryRegion image;
+     MemoryRegion ram;
+@@ -64,6 +75,8 @@ typedef struct M02Uv008 {
+     uint32_t adc_channel;
+     uint32_t adc_status;
+     unsigned adc_busy_reads;
++    bool adc_conversion_active;
++    uint32_t adc_result_channel;
+     MemoryRegion spi0;
+     uint32_t spi0_reg[0x64 / 4];
+     uint8_t spi0_rx;
+@@ -85,6 +98,27 @@ typedef struct M02Uv008 {
+     uint32_t watchdog_reg[0x18 / 4];
+     uint32_t key_matrix_mask;
+     uint32_t button_mask;
++    int64_t rotary_target;
++    int64_t rotary_qpos;
++    uint32_t volume;
++    QEMUTimer *ms_timer;
++    int64_t ms_deadline_ns;
++    int64_t clock_epoch_ns;
++    const char *schedule_path;
++    Uv008ScheduleEvent *schedule_events;
++    size_t schedule_count;
++    size_t schedule_capacity;
++    size_t schedule_pos;
++    bool schedule_present;
++    int64_t stop_tick;
++    bool stop_tick_valid;
++    bool shutdown_requested;
++    uint64_t event_seq;
++    uint32_t observed_gpio1_dr;
++    uint32_t observed_timer0_ctrl;
++    uint32_t observed_adc_data;
++    bool observed_adc_data_valid;
++    uint32_t observed_ext[3];
+     QEMUTimer *ui_timer;
+     const char *ui_input_path;
+     const char *ui_fb_path;
+@@ -97,6 +131,290 @@ typedef struct M02Uv008 {
+ #define UV008_CACHE_BASE 0xe000f000
+ #define UV008_AUX_RAM_BASE 0x18000000
+ #define UV008_AUX_RAM_SIZE 0x8000
++#define UV008_VOLUME_MAX 32U
++
++/* Observation record sequence numbers are shared by all record types and start at 0. */
++static int64_t uv008_tick_ms(M02Uv008 *s)
++{
++    return (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->clock_epoch_ns) / 1000000LL;
++}
++
++static uint64_t uv008_next_event_seq(M02Uv008 *s)
++{
++    return s->event_seq++;
++}
++
++static void uv008_emit_input(M02Uv008 *s, uint32_t key_matrix_mask,
++                             uint32_t button_mask, int64_t rotary_steps,
++                             uint32_t volume)
++{
++    printf("UV008_INPUT %" PRId64 " %" PRIu64 " 0x%08x 0x%08x %" PRId64 " %u\n",
++           uv008_tick_ms(s), uv008_next_event_seq(s), key_matrix_mask,
++           button_mask, rotary_steps, volume);
++    fflush(stdout);
++}
++
++static void uv008_emit_reg(M02Uv008 *s, const char *name, uint32_t addr,
++                           uint32_t old_value, uint32_t new_value)
++{
++    printf("UV008_REG %" PRId64 " %" PRIu64 " %s 0x%08x 0x%08x 0x%08x\n",
++           uv008_tick_ms(s), uv008_next_event_seq(s), name, addr,
++           old_value, new_value);
++    fflush(stdout);
++}
++
++static void uv008_note_reg(M02Uv008 *s, const char *name, uint32_t addr,
++                           uint32_t *observed, uint32_t new_value)
++{
++    uint32_t old_value = *observed;
++
++    if (old_value == new_value) {
++        return;
++    }
++    *observed = new_value;
++    uv008_emit_reg(s, name, addr, old_value, new_value);
++}
++
++static void uv008_note_adc_data(M02Uv008 *s, uint32_t new_value)
++{
++    uint32_t old_value = s->observed_adc_data_valid ? s->observed_adc_data : 0;
++
++    if (s->observed_adc_data_valid && old_value == new_value) {
++        return;
++    }
++    s->observed_adc_data_valid = true;
++    s->observed_adc_data = new_value;
++    uv008_emit_reg(s, "ADC_DATA_AB", 0x140d0030, old_value, new_value);
++}
++
++static uint32_t uv008_clamp_volume(int64_t volume)
++{
++    if (volume < 0) {
++        return 0;
++    }
++    if (volume > UV008_VOLUME_MAX) {
++        return UV008_VOLUME_MAX;
++    }
++    return volume;
++}
++
++static void uv008_apply_input(M02Uv008 *s, uint32_t key_matrix_mask,
++                              uint32_t button_mask, int64_t rotary_steps,
++                              int64_t volume, bool have_rotary,
++                              bool have_volume)
++{
++    int64_t new_rotary = have_rotary ? rotary_steps : s->rotary_target;
++    uint32_t new_volume = have_volume ? uv008_clamp_volume(volume) : s->volume;
++
++    if (key_matrix_mask == s->key_matrix_mask &&
++        button_mask == s->button_mask &&
++        new_rotary == s->rotary_target &&
++        new_volume == s->volume) {
++        return;
++    }
++    s->key_matrix_mask = key_matrix_mask;
++    s->button_mask = button_mask;
++    s->rotary_target = new_rotary;
++    s->volume = new_volume;
++    uv008_emit_input(s, key_matrix_mask, button_mask, new_rotary, new_volume);
++}
++
++static int uv008_schedule_compare(const void *lhs, const void *rhs)
++{
++    const Uv008ScheduleEvent *a = lhs;
++    const Uv008ScheduleEvent *b = rhs;
++
++    if (a->tick_ms < b->tick_ms) {
++        return -1;
++    }
++    if (a->tick_ms > b->tick_ms) {
++        return 1;
++    }
++    if (a->seq < b->seq) {
++        return -1;
++    }
++    if (a->seq > b->seq) {
++        return 1;
++    }
++    return 0;
++}
++
++static void uv008_reload_schedule(M02Uv008 *s)
++{
++    g_autofree gchar *contents = NULL;
++    g_autofree gchar *stop_contents = NULL;
++    const char *stop_text = NULL;
++    char *saveptr = NULL;
++    char *line;
++
++    g_free(s->schedule_events);
++    s->schedule_events = NULL;
++    s->schedule_count = 0;
++    s->schedule_capacity = 0;
++    s->schedule_pos = 0;
++    s->schedule_present = false;
++    s->stop_tick = 0;
++    s->stop_tick_valid = false;
++
++#ifdef __EMSCRIPTEN__
++    s->schedule_path = "/uv008-schedule";
++#else
++    s->schedule_path = getenv("UV008_SCHEDULE_PATH");
++#endif
++    if (s->schedule_path &&
++        g_file_get_contents(s->schedule_path, &contents, NULL, NULL)) {
++        s->schedule_present = true;
++        for (line = strtok_r(contents, "\n", &saveptr); line;
++             line = strtok_r(NULL, "\n", &saveptr)) {
++            long long tick_ms;
++            long long seq;
++            long long key_matrix_mask;
++            long long button_mask;
++            long long rotary_steps;
++            long long volume;
++            Uv008ScheduleEvent *event;
++
++            if (sscanf(line, "%lld %lld %lld %lld %lld %lld",
++                       &tick_ms, &seq, &key_matrix_mask, &button_mask,
++                       &rotary_steps, &volume) != 6 ||
++                key_matrix_mask < 0 || key_matrix_mask > 0xffffffffLL ||
++                button_mask < 0 || button_mask > 0xffffffffLL) {
++                continue;
++            }
++            if (s->schedule_count == s->schedule_capacity) {
++                s->schedule_capacity = s->schedule_capacity ? s->schedule_capacity * 2 : 16;
++                s->schedule_events = g_renew(Uv008ScheduleEvent,
++                                             s->schedule_events,
++                                             s->schedule_capacity);
++            }
++            event = &s->schedule_events[s->schedule_count++];
++            event->tick_ms = tick_ms;
++            event->seq = seq;
++            event->key_matrix_mask = (uint32_t)key_matrix_mask;
++            event->button_mask = (uint32_t)button_mask;
++            event->rotary_steps = rotary_steps;
++            event->volume = volume;
++        }
++        if (s->schedule_count > 1) {
++            qsort(s->schedule_events, s->schedule_count,
++                  sizeof(s->schedule_events[0]), uv008_schedule_compare);
++        }
++    }
++
++#ifdef __EMSCRIPTEN__
++    if (g_file_get_contents("/uv008-stop-tick", &stop_contents, NULL, NULL)) {
++        stop_text = stop_contents;
++    }
++#else
++    stop_text = getenv("UV008_STOP_TICK");
++#endif
++    if (stop_text) {
++        long long stop_tick;
++
++        if (sscanf(stop_text, "%lld", &stop_tick) == 1) {
++            s->stop_tick = stop_tick;
++            s->stop_tick_valid = true;
++        }
++    }
++}
++
++static void uv008_apply_due_schedule(M02Uv008 *s, int64_t tick_ms)
++{
++    while (s->schedule_pos < s->schedule_count &&
++           s->schedule_events[s->schedule_pos].tick_ms <= tick_ms) {
++        Uv008ScheduleEvent *event = &s->schedule_events[s->schedule_pos++];
++
++        uv008_apply_input(s, event->key_matrix_mask, event->button_mask,
++                          event->rotary_steps, event->volume, true, true);
++    }
++}
++
++static uint32_t uv008_gpio_ext_value(M02Uv008 *s, unsigned bank)
++{
++    uint32_t ext = 0xffffffffU;
++
++    if (bank == 0) {
++        switch (s->rotary_qpos & 3) {
++        case 1:
++            ext &= ~(1U << 13);
++            break;
++        case 2:
++            ext &= ~((1U << 13) | (1U << 14));
++            break;
++        case 3:
++            ext &= ~(1U << 14);
++            break;
++        default:
++            break;
++        }
++    } else if (bank == 1) {
++        if (s->button_mask & 0x04U) {
++            ext &= ~(1U << 7);
++        }
++        if (s->button_mask & 0x20U) {
++            ext &= ~(1U << 16);
++        }
++    } else if (bank == 2) {
++        if (s->button_mask & 0x10U) { ext &= ~(1U << 18); }
++        if (s->button_mask & 0x01U) { ext &= ~(1U << 19); }
++        if (s->button_mask & 0x02U) { ext &= ~(1U << 20); }
++        if (s->button_mask & 0x08U) { ext &= ~(1U << 21); }
++        for (unsigned row = 0; row < 3; row++) {
++            if ((s->gpio_reg[1][0] & (1U << (4 + row))) == 0) {
++                for (unsigned col = 0; col < 6; col++) {
++                    if (s->key_matrix_mask & (1U << (row * 6 + col))) {
++                        ext &= ~(1U << (17 + col));
++                    }
++                }
++            }
++        }
++    }
++    return ext;
++}
++
++static void uv008_note_ext_port(M02Uv008 *s, unsigned bank)
++{
++    static const char * const names[3] = {
++        "GPIO0_EXT_PORTA", "GPIO1_EXT_PORTA", "GPIO2_EXT_PORTA",
++    };
++    static const uint32_t addrs[3] = {
++        0x14020050, 0x14100050, 0x14110050,
++    };
++
++    uv008_note_reg(s, names[bank], addrs[bank], &s->observed_ext[bank],
++                   uv008_gpio_ext_value(s, bank));
++}
++
++static void uv008_sample_ext_ports(M02Uv008 *s)
++{
++    for (unsigned bank = 0; bank < 3; bank++) {
++        uv008_note_ext_port(s, bank);
++    }
++}
++
++static void uv008_advance_rotary(M02Uv008 *s)
++{
++    int64_t target_qpos = s->rotary_target * 4;
++
++    if (s->rotary_qpos < target_qpos) {
++        s->rotary_qpos++;
++    } else if (s->rotary_qpos > target_qpos) {
++        s->rotary_qpos--;
++    }
++}
++
++static uint32_t uv008_crc32(const uint8_t *data, size_t len)
++{
++    uint32_t crc = 0xffffffffU;
++
++    for (size_t i = 0; i < len; i++) {
++        crc ^= data[i];
++        for (unsigned bit = 0; bit < 8; bit++) {
++            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
++        }
++    }
++    return crc ^ 0xffffffffU;
++}
+ 
+ /* Functional emulation has no guest cache lines or cache timing to invalidate. */
+ static MemTxResult uv008_cache_read(void *opaque, hwaddr addr, uint64_t *data,
+@@ -371,6 +689,12 @@ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+     }
+     uint32_t prev = reg[addr / 4];
+     reg[addr / 4] = data;
++    if (gb->bank == 1 && addr == 0) {
++        uv008_note_reg(s, "GPIO1_DR", 0x14100000,
++                       &s->observed_gpio1_dr, reg[addr / 4]);
++        /* Key-scan row pulses are narrower than the 1 ms observation grid. */
++        uv008_note_ext_port(s, 2);
++    }
+     if (gb->bank == 2 && addr == 0) {
+         if (!(data & 0x04)) {
+             s->lcd_active = true;
+@@ -408,31 +732,7 @@ static MemTxResult uv008_gpio_read(void *opaque, hwaddr addr, uint64_t *data,
+         return MEMTX_ERROR;
+     }
+     if (addr == 0x50) {
+-        uint32_t ext = 0xffffffffU;
+-
+-        if (gb->bank == 1) {
+-            if (s->button_mask & 0x04U) {
+-                ext &= ~(1U << 7);
+-            }
+-            if (s->button_mask & 0x20U) {
+-                ext &= ~(1U << 16);
+-            }
+-        } else if (gb->bank == 2) {
+-            if (s->button_mask & 0x10U) { ext &= ~(1U << 18); }
+-            if (s->button_mask & 0x01U) { ext &= ~(1U << 19); }
+-            if (s->button_mask & 0x02U) { ext &= ~(1U << 20); }
+-            if (s->button_mask & 0x08U) { ext &= ~(1U << 21); }
+-            for (unsigned row = 0; row < 3; row++) {
+-                if ((s->gpio_reg[1][0] & (1U << (4 + row))) == 0) {
+-                    for (unsigned col = 0; col < 6; col++) {
+-                        if (s->key_matrix_mask & (1U << (row * 6 + col))) {
+-                            ext &= ~(1U << (17 + col));
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-        *data = ext;
++        *data = uv008_gpio_ext_value(s, gb->bank);
+         return MEMTX_OK;
+     }
+     if (addr != 0 && addr != 4 && addr != 0x30) {
+@@ -479,6 +779,17 @@ static const MemoryRegionOps uv008_pwm_ops = {
+     .impl = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++static uint32_t uv008_adc_result(M02Uv008 *s, uint32_t channel)
++{
++    if (channel == 0) {
++        uint32_t counts = s->volume * 32;
++
++        /* The ADC is 10 bits wide, so the top volume level saturates at 1023. */
++        return counts > 1023 ? 1023 : counts;
++    }
++    return 800U << 16; /* Synthetic input in bits 25:16 for channels 1 and 2. */
++}
++
+ static MemTxResult uv008_adc_read(void *opaque, hwaddr addr, uint64_t *data,
+                                   unsigned size, MemTxAttrs attrs)
+ {
+@@ -489,7 +800,7 @@ static MemTxResult uv008_adc_read(void *opaque, hwaddr addr, uint64_t *data,
+     }
+     switch (addr) {
+     case 0x0c:
+-        if (!s->adc_status) {
++        if (!s->adc_conversion_active) {
+             *data = 0;
+             return MEMTX_OK;
+         }
+@@ -504,10 +815,12 @@ static MemTxResult uv008_adc_read(void *opaque, hwaddr addr, uint64_t *data,
+         *data = 0; /* This probe expects an idle controller before conversion. */
+         break;
+     case 0x30:
+-        if (!s->adc_status || s->adc_busy_reads) {
++        if (!s->adc_conversion_active || s->adc_busy_reads) {
+             goto unexpected;
+         }
+-        *data = 800U << 16; /* Synthetic battery input for channel 1 (bits 25:16), in ADC counts. */
++        *data = uv008_adc_result(s, s->adc_result_channel);
++        uv008_note_adc_data(s, (uint32_t)*data);
++        s->adc_conversion_active = false;
+         s->adc_status = 0;
+         break;
+     default:
+@@ -531,6 +844,7 @@ static MemTxResult uv008_adc_write(void *opaque, hwaddr addr, uint64_t data,
+     switch (addr) {
+     case 0:
+         if (data == 0) {
++            s->adc_conversion_active = false;
+             s->adc_status = 0;
+             s->adc_busy_reads = 0;
+         } else if (data != 2 && data != 8) {
+@@ -541,11 +855,13 @@ static MemTxResult uv008_adc_write(void *opaque, hwaddr addr, uint64_t data,
+         s->adc_intr = data;
+         break;
+     case 0x14:
+-        if (data != 1 || s->adc_channel != 2 || s->adc_intr != 0x10002) {
++        if (data != 1 || s->adc_channel > 2 || s->adc_intr != 0x10002) {
+             goto unexpected;
+         }
++        s->adc_conversion_active = true;
++        s->adc_result_channel = s->adc_channel;
+         s->adc_busy_reads = 1;
+-        s->adc_status = s->adc_channel;
++        s->adc_status = s->adc_channel ? s->adc_channel : 1;
+         break;
+     case 0x20:
+         if (data != 2 && data != 3) {
+@@ -840,13 +1156,9 @@ static const MemoryRegionOps uv008_pic_ops = {
+ };
+ 
+ 
+-#ifdef __EMSCRIPTEN__
+-#define UV008_SYSTICK_NS 2000000LL
+-#define UV008_UI_NS 25000000LL
+-#else
+ #define UV008_SYSTICK_NS 1000000LL
+ #define UV008_UI_NS 10000000LL
+-#endif
++#define UV008_MS_NS 1000000LL
+ 
+ #define UV008_TIMER_BASE 0x14000000
+ #define UV008_IRQ_TIMER0 1
+@@ -934,6 +1246,10 @@ static MemTxResult uv008_timer_write(void *opaque, hwaddr addr, uint64_t data,
+         break;
+     case 0x08:
+         s->timer_ctrl[idx] = data;
++        if (idx == 0) {
++            uv008_note_reg(s, "TIMER0_CTRL", 0x14000008,
++                           &s->observed_timer0_ctrl, s->timer_ctrl[idx]);
++        }
+         if (idx == 0 || idx == 1) {
+             if ((s->timer_ctrl[0] & 1) || (s->timer_ctrl[1] & 1)) {
+                 if (!timer_pending(s->systick_timer)) {
+@@ -961,27 +1277,46 @@ static const MemoryRegionOps uv008_timer_ops = {
+     .impl = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++static void uv008_ms_timer_cb(void *opaque)
++{
++    M02Uv008 *s = opaque;
++    int64_t tick_ms = uv008_tick_ms(s);
++
++    uv008_apply_due_schedule(s, tick_ms);
++    uv008_advance_rotary(s);
++    uv008_sample_ext_ports(s);
++    if (s->stop_tick_valid && !s->shutdown_requested && tick_ms >= s->stop_tick) {
++        s->shutdown_requested = true;
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++        /* In icount mode this timer normally runs on the vCPU thread. */
++        cpu_stop_current();
++    }
++
++    s->ms_deadline_ns += UV008_MS_NS;
++    timer_mod(s->ms_timer, s->ms_deadline_ns);
++}
++
+ static void uv008_ui_timer_cb(void *opaque)
+ {
+     M02Uv008 *s = opaque;
+     g_autofree gchar *buf = NULL;
+-    bool flush_due = true;
+ 
+     s->ui_tick++;
+-    if (s->ui_input_path &&
++    if (!s->schedule_present && s->ui_input_path &&
+         g_file_get_contents(s->ui_input_path, &buf, NULL, NULL)) {
+         unsigned km = 0;
+         unsigned bm = 0;
+-
+-        if (sscanf(buf, "%u %u", &km, &bm) == 2) {
+-            s->key_matrix_mask = km;
+-            s->button_mask = bm;
++        long long rotary_steps = 0;
++        long long volume = 0;
++        int fields = sscanf(buf, "%u %u %lld %lld",
++                            &km, &bm, &rotary_steps, &volume);
++
++        if (fields >= 2) {
++            uv008_apply_input(s, km, bm, rotary_steps, volume,
++                              fields >= 3, fields >= 4);
+         }
+     }
+-#ifdef __EMSCRIPTEN__
+-    flush_due = (s->ui_tick & 1) == 0;
+-#endif
+-    if (flush_due && s->ui_fb_path && s->lcd_on &&
++    if (s->ui_fb_path && s->lcd_on &&
+         s->lcd_pixels_written != s->lcd_last_flushed_pixels) {
+         bool written = false;
+ #ifdef __EMSCRIPTEN__
+@@ -1006,10 +1341,14 @@ static void uv008_ui_timer_cb(void *opaque)
+         }
+ #endif
+         if (written) {
++            uint32_t fb_hash = uv008_crc32((const uint8_t *)s->lcd_fb,
++                                           sizeof(s->lcd_fb));
++
+             s->lcd_last_flushed_pixels = s->lcd_pixels_written;
+             s->lcd_frame_seq++;
+-            printf("UV008_FRAME %u %u %u\n", s->lcd_frame_seq,
+-                   s->lcd_pixels_written, s->lcd_nonzero_pixels);
++            printf("UV008_FRAME %" PRId64 " %" PRIu64 " %u %u %u 0x%08x\n",
++                   uv008_tick_ms(s), uv008_next_event_seq(s), s->lcd_frame_seq,
++                   s->lcd_pixels_written, s->lcd_nonzero_pixels, fb_hash);
+             fflush(stdout);
+         }
+     }
+@@ -1058,6 +1397,8 @@ static void m02_reset(void *opaque)
+     fixture->adc_channel = 0;
+     fixture->adc_status = 0;
+     fixture->adc_busy_reads = 0;
++    fixture->adc_conversion_active = false;
++    fixture->adc_result_channel = 0;
+     memset(fixture->spi0_reg, 0, sizeof(fixture->spi0_reg));
+     fixture->spi0_rx = 0xff;
+     if (fixture->flash_data) {
+@@ -1078,6 +1419,25 @@ static void m02_reset(void *opaque)
+     memset(fixture->timer_intstat, 0, sizeof(fixture->timer_intstat));
+     fixture->key_matrix_mask = 0;
+     fixture->button_mask = 0;
++    fixture->rotary_target = 0;
++    fixture->rotary_qpos = 0;
++    fixture->volume = 0;
++    fixture->event_seq = 0;
++    fixture->observed_gpio1_dr = 0;
++    fixture->observed_timer0_ctrl = 0;
++    fixture->observed_adc_data = 0;
++    fixture->observed_adc_data_valid = false;
++    fixture->observed_ext[0] = 0xffffffffU;
++    fixture->observed_ext[1] = 0xffffffffU;
++    fixture->observed_ext[2] = 0xffffffffU;
++    fixture->shutdown_requested = false;
++    fixture->clock_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uv008_reload_schedule(fixture);
++    if (fixture->ms_timer) {
++        timer_del(fixture->ms_timer);
++        fixture->ms_deadline_ns = fixture->clock_epoch_ns + UV008_MS_NS;
++        timer_mod(fixture->ms_timer, fixture->ms_deadline_ns);
++    }
+     fixture->ui_tick = 0;
+     fixture->lcd_last_flushed_pixels = 0;
+     fixture->lcd_frame_seq = 0;
+@@ -1138,6 +1498,7 @@ static void m02_init(MachineState *machine)
+                           "m02.uv008.spi0", 0x64);
+     memory_region_add_subregion(sysmem, UV008_SPI0_BASE, &fixture->spi0);
+     fixture->systick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_systick_cb, fixture);
++    fixture->ms_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_ms_timer_cb, fixture);
+     memory_region_init_io(&fixture->timer, NULL, &uv008_timer_ops, fixture,
+                           "m02.uv008.timer", 0x100);
+     memory_region_add_subregion(sysmem, UV008_TIMER_BASE, &fixture->timer);

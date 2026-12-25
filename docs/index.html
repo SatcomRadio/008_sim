@@ -5,14 +5,38 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>UV008 M02 simulator</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem; background: #101418; color: #e8eef2; }
-    button, input { font: inherit; margin: 0.2rem; }
-    button { padding: 0.45rem 0.7rem; }
+    body { font-family: system-ui, sans-serif; margin: 1.4rem; background: #101418; color: #e8eef2; }
+    button, input, select { font: inherit; margin: 0.2rem; }
+    button, select { padding: 0.42rem 0.65rem; }
+    button:disabled, select:disabled, input:disabled { opacity: 0.55; }
+    a { color: #8bd3ff; }
+    section { border: 1px solid #2b3942; border-radius: 0.5rem; padding: 0.75rem; margin: 0.8rem 0; max-width: 70rem; }
+    h1 { margin-bottom: 0.3rem; }
+    h2 { font-size: 1.05rem; margin: 0 0 0.55rem; }
     .controls { display: grid; grid-template-columns: repeat(6, minmax(4.2rem, auto)); gap: 0.35rem; max-width: 34rem; }
     .side { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.7rem; }
     .active { outline: 3px solid #63c7ff; }
-    #metrics { background: #071015; padding: 0.8rem; max-width: 44rem; white-space: pre-wrap; }
+    #metrics { background: #071015; padding: 0.8rem; max-width: 64rem; white-space: pre-wrap; font-size: 0.78rem; }
     canvas { display: block; margin: 1rem 0; }
+    .panel-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }
+    output { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; color: #c9f2ff; }
+    #volume-slider { width: 12rem; vertical-align: middle; }
+    #registers { border-collapse: collapse; width: 100%; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.78rem; }
+    #registers th, #registers td { border: 1px solid #30414c; padding: 0.28rem 0.38rem; text-align: left; vertical-align: top; }
+    #registers thead th { background: #18242c; }
+    #registers tbody th { color: #a9d7f2; white-space: nowrap; }
+    .register-address { display: block; color: #7f96a3; font-size: 0.72rem; font-weight: normal; }
+    #registers tr.changed td, #registers tr.changed th { animation: register-flash 0.55s ease-out; }
+    @keyframes register-flash { from { background: #735c16; } to { background: transparent; } }
+    #timeline-scrub { width: min(42rem, 75vw); vertical-align: middle; }
+    #timeline-events { height: 13rem; overflow-y: auto; border: 1px solid #30414c; background: #071015; padding: 0.3rem; margin-top: 0.45rem; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.76rem; }
+    .timeline-event { display: block; width: 100%; border: 0; border-left: 0.35rem solid #777; background: transparent; color: #d8e8ef; text-align: left; padding: 0.16rem 0.3rem; margin: 0; font: inherit; cursor: pointer; }
+    .timeline-event:hover, .timeline-event:focus { background: #173245; }
+    .timeline-event.input { border-left-color: #64c7ff; }
+    .timeline-event.register { border-left-color: #e5c15d; }
+    .timeline-event.frame { border-left-color: #77dd77; }
+    .note { color: #b9c8cf; max-width: 66rem; }
+    .small { color: #9fb1ba; font-size: 0.8rem; }
   </style>
 </head>
 <body>
@@ -25,38 +49,89 @@
   </select></label>
   <button id="boot" type="button">Boot from reset</button>
   <button id="reset" type="button" disabled>Reset</button>
+  <button id="stop" type="button" disabled>Stop</button>
   <p id="status" role="status" aria-live="polite">idle</p>
   <canvas id="lcd" width="160" height="128" style="width:480px;height:384px;image-rendering:pixelated;background:#000;border:2px solid #333;"></canvas>
   <pre id="metrics">{}</pre>
 
-  <h2>UV008 controls</h2>
-  <div class="controls">
-    <button id="key-right" data-matrix="0" type="button">RIGHT</button>
-    <button id="key-exit" data-matrix="1" type="button">EXIT / BACK</button>
-    <button id="key-3" data-matrix="2" type="button">3</button>
-    <button id="key-6" data-matrix="3" type="button">6</button>
-    <button id="key-9" data-matrix="4" type="button">9</button>
-    <button id="key-hash" data-matrix="5" type="button">#</button>
-    <button id="key-up" data-matrix="6" type="button">UP</button>
-    <button id="key-down" data-matrix="7" type="button">DOWN</button>
-    <button id="key-2" data-matrix="8" type="button">2</button>
-    <button id="key-5" data-matrix="9" type="button">5</button>
-    <button id="key-8" data-matrix="10" type="button">8</button>
-    <button id="key-0" data-matrix="11" type="button">0</button>
-    <button id="key-left" data-matrix="12" type="button">LEFT</button>
-    <button id="key-menu" data-matrix="13" type="button">MENU / OK</button>
-    <button id="key-1" data-matrix="14" type="button">1</button>
-    <button id="key-4" data-matrix="15" type="button">4</button>
-    <button id="key-7" data-matrix="16" type="button">7</button>
-    <button id="key-star" data-matrix="17" type="button">*</button>
-  </div>
-  <div class="side">
-    <button id="btn-ptt" data-button="4" type="button">PTT</button>
-    <button id="btn-sk1" data-button="1" type="button">SK1</button>
-    <button id="btn-sk2" data-button="2" type="button">SK2</button>
-    <button id="btn-top" data-button="32" type="button">TOP</button>
-  </div>
-  <p>Physical-vs-virtual mapping: the 18-key UV008 matrix plus PTT, SK1, SK2, and TOP side buttons are modeled. The rotary/volume knob is not yet modeled.</p>
+  <section aria-labelledby="controls-heading">
+    <h2 id="controls-heading">UV008 controls</h2>
+    <div class="controls">
+      <button id="key-right" data-matrix="0" data-control="RIGHT" type="button">RIGHT</button>
+      <button id="key-exit" data-matrix="1" data-control="EXIT_BACK" type="button">EXIT / BACK</button>
+      <button id="key-3" data-matrix="2" data-control="KEY_3" type="button">3</button>
+      <button id="key-6" data-matrix="3" data-control="KEY_6" type="button">6</button>
+      <button id="key-9" data-matrix="4" data-control="KEY_9" type="button">9</button>
+      <button id="key-hash" data-matrix="5" data-control="HASH" type="button">#</button>
+      <button id="key-up" data-matrix="6" data-control="UP" type="button">UP</button>
+      <button id="key-down" data-matrix="7" data-control="DOWN" type="button">DOWN</button>
+      <button id="key-2" data-matrix="8" data-control="KEY_2" type="button">2</button>
+      <button id="key-5" data-matrix="9" data-control="KEY_5" type="button">5</button>
+      <button id="key-8" data-matrix="10" data-control="KEY_8" type="button">8</button>
+      <button id="key-0" data-matrix="11" data-control="KEY_0" type="button">0</button>
+      <button id="key-left" data-matrix="12" data-control="LEFT" type="button">LEFT</button>
+      <button id="key-menu" data-matrix="13" data-control="MENU_OK" type="button">MENU / OK</button>
+      <button id="key-1" data-matrix="14" data-control="KEY_1" type="button">1</button>
+      <button id="key-4" data-matrix="15" data-control="KEY_4" type="button">4</button>
+      <button id="key-7" data-matrix="16" data-control="KEY_7" type="button">7</button>
+      <button id="key-star" data-matrix="17" data-control="STAR" type="button">*</button>
+    </div>
+    <div class="side">
+      <button id="btn-ptt" data-button="4" data-control="PTT" type="button">PTT</button>
+      <button id="btn-sk1" data-button="1" data-control="SK1" type="button">SK1</button>
+      <button id="btn-sk2" data-button="2" data-control="SK2" type="button">SK2</button>
+      <button id="btn-top" data-button="16" data-control="TOP" type="button">TOP</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="rotary-heading">
+    <h2 id="rotary-heading">Rotary / volume</h2>
+    <div class="panel-row">
+      <button id="rotary-ccw" type="button">⟲ CCW step</button>
+      <span>rotary detents <output id="rotary-position">0</output></span>
+      <button id="rotary-cw" type="button">CW step ⟳</button>
+      <label>Volume <input id="volume-slider" type="range" min="0" max="32" step="1" value="0"> <output id="volume-value">0</output>/32</label>
+    </div>
+    <p class="note">Physical-vs-virtual mapping: the 18-key UV008 matrix, PTT, SK1, SK2, TOP, rotary CW/CCW, and volume are covered by the simulator input model. Rotary and volume are exercisable simulator controls with exact input/register transitions, but on this UV008 firmware they produce no firmware-visible display response: the firmware never software-reads the rotary encoder pins, and volume is an analog potentiometer path. The power knob is mechanical; Boot/Stop serve as power in this UI.</p>
+  </section>
+
+  <section aria-labelledby="scenario-heading">
+    <h2 id="scenario-heading">Scenario &amp; replay</h2>
+    <div class="panel-row">
+      <input id="scenario-file" type="file" accept=".json,application/json">
+      <button id="load-demo-scenario" type="button">Load M04 demo scenario</button>
+      <button id="save-scenario" type="button">Save recorded scenario</button>
+      <label>Speed <select id="replay-speed">
+        <option value="normal">Normal 1x</option>
+        <option value="accelerated" selected>Accelerated</option>
+      </select></label>
+      <button id="replay-scenario" type="button">Replay Scenario</button>
+    </div>
+    <p id="scenario-status" class="small">no scenario loaded</p>
+  </section>
+
+  <section aria-labelledby="registers-heading">
+    <h2 id="registers-heading">Register view</h2>
+    <table id="registers">
+      <thead>
+        <tr><th>register</th><th>value</th><th>decoded fields</th><th>observation</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section aria-labelledby="timeline-heading">
+    <h2 id="timeline-heading">Timeline</h2>
+    <div class="panel-row">
+      <label for="timeline-scrub">tick</label>
+      <input id="timeline-scrub" type="range" min="0" max="0" step="1" value="0" disabled>
+      <output id="timeline-tick">0 live</output>
+      <button id="timeline-live" type="button" disabled>Live</button>
+    </div>
+    <div id="timeline-events" aria-label="captured input, register, and frame events"></div>
+    <p class="small">The scrubber uses the complete capture. The list renders the first 5000 captured entries in full; beyond that, high-frequency GPIO1 keypad row-scan writes are sampled to keep long live sessions responsive while inputs, frames, and other register transitions remain individually listed.</p>
+  </section>
+
   <p><a href="./m01.html">M01/M01b fixture runner</a> · <a href="./NOTICE.md">License &amp; source provenance</a></p>
   <script src="./coi-serviceworker.js"></script>
   <script type="module" src="./m02.mjs"></script>

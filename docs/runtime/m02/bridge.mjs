@@ -1,51 +1,11 @@
-export function createUv008Session({ onFrame = () => {}, onStatus = () => {}, onError = () => {} } = {}) {
-  let worker = null;
-  let lastImage = null;
-  let destroyed = false;
-
-  function spawn() {
-    worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
-    worker.addEventListener('message', event => {
-      const message = event.data;
-      if (message?.type === 'frame') {
-        onFrame(message);
-      } else if (message?.type === 'status') {
-        onStatus(message.message);
-      } else if (message?.type === 'error') {
-        onError(message.message);
-      }
-    });
-    worker.addEventListener('error', event => {
-      onError(event.message || 'UV008 worker error');
-    });
+function copyBytes(bytes) {
+  if (bytes instanceof Uint8Array) return new Uint8Array(bytes);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes.slice(0));
+  if (ArrayBuffer.isView(bytes)) {
+    return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
   }
-
-  function boot(imageBytes) {
-    lastImage = new Uint8Array(imageBytes);
-    const image = new Uint8Array(lastImage);
-    worker.postMessage({ type: 'boot', image }, [image.buffer]);
-    onStatus('booting');
-  }
-
-  spawn();
-  return {
-    boot,
-    setInput(keyMask, buttonMask) {
-      worker.postMessage({ type: 'input', keyMask: keyMask >>> 0, buttonMask: buttonMask >>> 0 });
-    },
-    reset() {
-      if (!lastImage) return;
-      worker.terminate();
-      spawn();
-      boot(lastImage);
-      onStatus('reset');
-    },
-    destroy() {
-      if (destroyed) return;
-      destroyed = true;
-      worker.terminate();
-    },
-  };
+  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+  throw new TypeError('firmware image must be bytes');
 }
 
 function decodeBase64(text) {
@@ -57,65 +17,366 @@ function decodeBase64(text) {
   return bytes;
 }
 
-export function createUv008NativeSession({ onFrame = () => {}, onStatus = () => {}, onError = () => {} } = {}) {
+function encodeBase64(bytes) {
+  const view = copyBytes(bytes);
+  let binary = '';
+  const chunkSize = 8192;
+  for (let offset = 0; offset < view.length; offset += chunkSize) {
+    const chunk = view.subarray(offset, Math.min(offset + chunkSize, view.length));
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+function createCallbackHub(initial = {}) {
+  const listeners = {
+    input: new Set(),
+    register: new Set(),
+    frame: new Set(),
+    status: new Set(),
+    error: new Set(),
+    exit: new Set(),
+  };
+  const initialNames = {
+    onInput: 'input',
+    onRegister: 'register',
+    onFrame: 'frame',
+    onStatus: 'status',
+    onError: 'error',
+    onExit: 'exit',
+  };
+  for (const [optionName, type] of Object.entries(initialNames)) {
+    if (typeof initial[optionName] === 'function') listeners[type].add(initial[optionName]);
+  }
+
+  function emit(type, payload) {
+    for (const callback of [...listeners[type]]) {
+      try {
+        callback(payload);
+      } catch (error) {
+        if (type !== 'error') emit('error', error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+
+  function on(type, callback) {
+    if (typeof callback !== 'function') throw new TypeError(`${type} callback must be a function`);
+    listeners[type].add(callback);
+    return () => listeners[type].delete(callback);
+  }
+
+  return {
+    emit,
+    onInput: callback => on('input', callback),
+    onRegister: callback => on('register', callback),
+    onFrame: callback => on('frame', callback),
+    onStatus: callback => on('status', callback),
+    onError: callback => on('error', callback),
+    onExit: callback => on('exit', callback),
+  };
+}
+
+function normalizeInputUpdate(current, first, second) {
+  const next = { ...current };
+  if (first && typeof first === 'object') {
+    if (first.keyMask !== undefined) next.keyMask = first.keyMask >>> 0;
+    if (first.buttonMask !== undefined) next.buttonMask = first.buttonMask >>> 0;
+    if (first.rotarySteps !== undefined) next.rotarySteps = Math.trunc(Number(first.rotarySteps)) | 0;
+    if (first.volume !== undefined) next.volume = Math.trunc(Number(first.volume));
+  } else {
+    next.keyMask = Number(first) >>> 0;
+    next.buttonMask = Number(second) >>> 0;
+  }
+  if (!Number.isFinite(next.rotarySteps)) next.rotarySteps = 0;
+  if (!Number.isFinite(next.volume)) next.volume = 0;
+  return next;
+}
+
+function bootOptionPayload(options = {}) {
+  const payload = {};
+  for (const name of ['schedule', 'stopTickMs', 'icountShift', 'paced']) {
+    if (options[name] !== undefined) payload[name] = options[name];
+  }
+  return payload;
+}
+
+function normalizeHashText(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return (value >>> 0).toString(16).padStart(8, '0');
+  }
+  return String(value).replace(/^0x/i, '').toLowerCase().padStart(8, '0');
+}
+
+/**
+ * Preserve legacy field spellings while adding the fixed contract aliases.
+ * The M02 worker/SSE transport uses compact names (`pixels`, `reg`, `addr`),
+ * while the engine stdout contract names the same quantities explicitly.
+ * Consumers may therefore use either spelling without a conversion layer.
+ */
+function enrichObservationPayload(type, payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const enriched = { ...payload };
+  if (type === 'frame') {
+    if (enriched.pixelsWritten === undefined && enriched.pixels !== undefined) {
+      enriched.pixelsWritten = enriched.pixels;
+    }
+    if (enriched.pixels === undefined && enriched.pixelsWritten !== undefined) {
+      enriched.pixels = enriched.pixelsWritten;
+    }
+    if (enriched.nonzeroPixels === undefined && enriched.nonzero !== undefined) {
+      enriched.nonzeroPixels = enriched.nonzero;
+    }
+    if (enriched.nonzero === undefined && enriched.nonzeroPixels !== undefined) {
+      enriched.nonzero = enriched.nonzeroPixels;
+    }
+    if (enriched.fbHashHex === undefined && enriched.fbHash !== undefined) {
+      enriched.fbHashHex = normalizeHashText(enriched.fbHash);
+    }
+    if (enriched.fbHash === undefined && enriched.fbHashHex !== undefined) {
+      enriched.fbHash = Number.parseInt(enriched.fbHashHex, 16);
+    } else if (typeof enriched.fbHash === 'string') {
+      enriched.fbHashHex = normalizeHashText(enriched.fbHash);
+    }
+  } else if (type === 'register') {
+    if (enriched.regName === undefined && enriched.reg !== undefined) enriched.regName = enriched.reg;
+    if (enriched.reg === undefined && enriched.regName !== undefined) enriched.reg = enriched.regName;
+    if (enriched.address === undefined && enriched.addr !== undefined) enriched.address = enriched.addr;
+    if (enriched.addr === undefined && enriched.address !== undefined) enriched.addr = enriched.address;
+  }
+  return enriched;
+}
+
+/**
+ * Browser in-worker Wasm UV008 adapter.
+ *
+ * The positional-callback construction form and legacy two-argument
+ * setInput(keyMask, buttonMask) form are retained for existing callers. The
+ * returned object additionally implements the shared adapter contract consumed
+ * by createSimulatorSession: object-form setInput(state), observation callback
+ * registration methods, boot options passthrough, and onExit.
+ */
+export function createUv008Session({
+  onFrame,
+  onStatus,
+  onError,
+  onInput,
+  onRegister,
+  onExit,
+} = {}) {
+  const hub = createCallbackHub({ onFrame, onStatus, onError, onInput, onRegister, onExit });
+  let worker = null;
+  let lastImage = null;
+  let lastBootOptions = {};
+  let destroyed = false;
+  let hasBooted = false;
+  let workerExited = false;
+  let inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
+
+  function spawn() {
+    worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
+    worker.addEventListener('message', event => {
+      const message = event.data;
+      if (!message || typeof message !== 'object') return;
+      if (message.type === 'frame') {
+        hub.emit('frame', enrichObservationPayload('frame', message));
+      } else if (message.type === 'input') {
+        hub.emit('input', message);
+      } else if (message.type === 'register') {
+        hub.emit('register', enrichObservationPayload('register', message));
+      } else if (message.type === 'status') {
+        hub.emit('status', message.message ?? 'worker status');
+      } else if (message.type === 'error') {
+        hub.emit('error', message.message ?? 'UV008 worker error');
+      } else if (message.type === 'exited') {
+        hasBooted = false;
+        workerExited = true;
+        inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
+        hub.emit('exit', message);
+      }
+    });
+    worker.addEventListener('error', event => {
+      hub.emit('error', event.message || 'UV008 worker error');
+    });
+  }
+
+  function restartWorker() {
+    worker?.terminate();
+    spawn();
+    hasBooted = false;
+    workerExited = false;
+    inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
+  }
+
+  function boot(imageBytes, options = {}) {
+    if (destroyed) throw new Error('UV008 Wasm session has been destroyed');
+    lastImage = copyBytes(imageBytes);
+    lastBootOptions = { ...options };
+    if (hasBooted || workerExited) restartWorker();
+    const image = copyBytes(lastImage);
+    const message = {
+      type: 'boot',
+      image,
+      ...bootOptionPayload(options),
+    };
+    worker.postMessage(message, [image.buffer]);
+    hasBooted = true;
+    hub.emit('status', 'booting');
+  }
+
+  spawn();
+  return {
+    boot,
+    setInput(keyMaskOrState, buttonMask) {
+      if (destroyed) throw new Error('UV008 Wasm session has been destroyed');
+      inputState = normalizeInputUpdate(inputState, keyMaskOrState, buttonMask);
+      worker.postMessage({ type: 'input', ...inputState });
+    },
+    reset() {
+      if (!lastImage || destroyed) return;
+      restartWorker();
+      boot(lastImage, lastBootOptions);
+      hub.emit('status', 'reset');
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      worker.terminate();
+    },
+    onInput: hub.onInput,
+    onRegister: hub.onRegister,
+    onFrame: hub.onFrame,
+    onStatus: hub.onStatus,
+    onError: hub.onError,
+    onExit: hub.onExit,
+  };
+}
+
+/**
+ * Browser HTTP/SSE native-QEMU adapter. Legacy positional callbacks and
+ * two-column setInput remain valid; object input state and observation
+ * registration methods implement the shared session adapter contract.
+ */
+export function createUv008NativeSession({
+  onFrame,
+  onStatus,
+  onError,
+  onInput,
+  onRegister,
+  onExit,
+} = {}) {
+  const hub = createCallbackHub({ onFrame, onStatus, onError, onInput, onRegister, onExit });
   let events = null;
   let lastImage = null;
+  let lastBootOptions = {};
   let destroyed = false;
+  let nativeRunning = false;
+  let suppressReplacementExit = false;
+  let inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
 
   function reportError(error) {
-    onError(error instanceof Error ? error.message : String(error));
+    hub.emit('error', error instanceof Error ? error.message : String(error));
+  }
+
+  function parseJsonEvent(event, label) {
+    try {
+      return JSON.parse(event.data);
+    } catch (error) {
+      reportError(new Error(`invalid native ${label} event: ${error.message}`));
+      return null;
+    }
   }
 
   function connectEvents() {
     events = new EventSource('/api/m02/events');
     events.addEventListener('frame', event => {
       if (destroyed) return;
+      const frame = parseJsonEvent(event, 'frame');
+      if (!frame) return;
       try {
-        const frame = JSON.parse(event.data);
-        frame.rgb565 = decodeBase64(frame.rgb565);
-        onFrame(frame);
+        if (typeof frame.rgb565 === 'string') frame.rgb565 = decodeBase64(frame.rgb565);
+        hub.emit('frame', enrichObservationPayload('frame', frame));
       } catch (error) {
         reportError(error);
       }
     });
+    for (const name of ['input', 'register']) {
+      events.addEventListener(name, event => {
+        if (destroyed) return;
+        const payload = parseJsonEvent(event, name);
+        if (payload) hub.emit(name, enrichObservationPayload(name, payload));
+      });
+    }
     events.addEventListener('status', event => {
       if (destroyed) return;
-      try {
-        const status = JSON.parse(event.data);
-        onStatus(status.message || 'native status');
-      } catch (error) {
-        reportError(error);
+      const status = parseJsonEvent(event, 'status');
+      if (status) hub.emit('status', status.message || 'native status');
+    });
+    events.addEventListener('exited', event => {
+      if (destroyed) return;
+      let payload = parseJsonEvent(event, 'exited') || { type: 'exited', code: null };
+      if (suppressReplacementExit) {
+        // /boot atomically stops any previous server-side QEMU before starting
+        // the replacement. That close can race the boot response over SSE.
+        // Forward it with explicit forced metadata so session replay can use
+        // it as an old-boot boundary without mistaking it for the new engine's
+        // stopTickMs exit.
+        suppressReplacementExit = false;
+        payload = { ...payload, forced: true, reason: 'terminated' };
+      } else {
+        nativeRunning = false;
       }
+      hub.emit('exit', payload);
     });
     events.addEventListener('error', event => {
       if (destroyed) return;
       if (event.data) {
-        try {
-          const payload = JSON.parse(event.data);
-          onError(payload.message || 'native QEMU error');
-          return;
-        } catch {
-          /* Fall through to the transport error below. */
-        }
+        const payload = parseJsonEvent(event, 'error');
+        if (payload) hub.emit('error', payload.message || 'native QEMU error');
+        // Malformed event payloads have already produced a precise parse error;
+        // reserve the transport message for browser/EventSource failures with
+        // no data payload.
+        return;
       }
-      onError('native event stream error');
+      hub.emit('error', 'native event stream error');
     });
   }
 
-  async function boot(imageBytes) {
-    lastImage = new Uint8Array(imageBytes);
+  async function boot(imageBytes, options = {}) {
+    if (destroyed) throw new Error('UV008 native session has been destroyed');
+    lastImage = copyBytes(imageBytes);
+    lastBootOptions = { ...options };
+    inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
+    const replacingRunningEngine = nativeRunning;
+    if (replacingRunningEngine) suppressReplacementExit = true;
     try {
-      const response = await fetch('/api/m02/boot', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: lastImage,
-      });
+      const useJsonBoot = Object.prototype.hasOwnProperty.call(options, 'schedule');
+      const response = useJsonBoot
+        ? await fetch('/api/m02/boot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageB64: encodeBase64(lastImage),
+            ...bootOptionPayload(options),
+          }),
+        })
+        : await fetch('/api/m02/boot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: lastImage,
+        });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || payload.ok !== true) {
         throw new Error(payload.error || `native boot failed with HTTP ${response.status}`);
       }
-      onStatus('booting');
+      nativeRunning = true;
+      hub.emit('status', 'booting');
     } catch (error) {
+      if (replacingRunningEngine) suppressReplacementExit = false;
+      nativeRunning = false;
+      // Preserve the historical interactive behavior: boot errors are reported
+      // through onError rather than surfacing as an unhandled rejection in the
+      // existing fire-and-forget UI click path.
       reportError(error);
     }
   }
@@ -123,11 +384,13 @@ export function createUv008NativeSession({ onFrame = () => {}, onStatus = () => 
   connectEvents();
   return {
     boot,
-    setInput(keyMask, buttonMask) {
+    setInput(keyMaskOrState, buttonMask) {
+      if (destroyed) throw new Error('UV008 native session has been destroyed');
+      inputState = normalizeInputUpdate(inputState, keyMaskOrState, buttonMask);
       fetch('/api/m02/input', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keyMask: keyMask >>> 0, buttonMask: buttonMask >>> 0 }),
+        body: JSON.stringify({ ...inputState }),
       }).then(async response => {
         if (!response.ok) {
           const payload = await response.json().catch(() => ({}));
@@ -136,9 +399,9 @@ export function createUv008NativeSession({ onFrame = () => {}, onStatus = () => 
       }).catch(reportError);
     },
     reset() {
-      if (!lastImage) return;
-      boot(lastImage);
-      onStatus('reset');
+      if (!lastImage || destroyed) return;
+      void boot(lastImage, lastBootOptions);
+      hub.emit('status', 'reset');
     },
     destroy() {
       if (destroyed) return;
@@ -146,5 +409,11 @@ export function createUv008NativeSession({ onFrame = () => {}, onStatus = () => 
       events?.close();
       fetch('/api/m02/stop', { method: 'POST', keepalive: true }).catch(() => {});
     },
+    onInput: hub.onInput,
+    onRegister: hub.onRegister,
+    onFrame: hub.onFrame,
+    onStatus: hub.onStatus,
+    onError: hub.onError,
+    onExit: hub.onExit,
   };
 }

@@ -1,0 +1,87 @@
+{
+  "schemaVersion": "uv008.scenario.v1",
+  "name": "m04-menu-rotary-volume",
+  "initialState": {
+    "mode": "reset"
+  },
+  "seed": 0,
+  "stopTickMs": 6240,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "notes": [
+    "This companion scenario first follows the same startup-notice dismissal and quick-menu navigation as the MENU_OK fixture.",
+    "The pair at tickMs 3000 seq 0/1 is the same documented coincident-tick ordering check: one clockwise and one counter-clockwise detent commute and cancel with no elapsed virtual milliseconds, so the pair cannot perturb the later deliberate net rotary position.",
+    "After the quick menu opens, two clockwise detents and one counter-clockwise detent are separate actions spaced by 40 ms. That is far more than the 4 ms quadrature interpolation time required for one detent, so every sub-step can complete before the next target is applied.",
+    "Volume changes to 16 and then 24 are also spaced generously. Rotary register transitions are observable machine state; volume changes are input-level controls and have no firmware-visible user-interface effect.",
+    "This fixture intentionally contains no framebuffer hashes and no firmware bytes; frame observations are produced by replay rather than embedded expectations."
+  ],
+  "inputs": [
+    {
+      "tickMs": 3000,
+      "seq": 0,
+      "control": "ROTARY_CW",
+      "value": 1
+    },
+    {
+      "tickMs": 3000,
+      "seq": 1,
+      "control": "ROTARY_CCW",
+      "value": 1
+    },
+    {
+      "tickMs": 3000,
+      "seq": 2,
+      "control": "MENU_OK",
+      "pressed": true
+    },
+    {
+      "tickMs": 3120,
+      "seq": 3,
+      "control": "MENU_OK",
+      "pressed": false
+    },
+    {
+      "tickMs": 3820,
+      "seq": 4,
+      "control": "MENU_OK",
+      "pressed": true
+    },
+    {
+      "tickMs": 3940,
+      "seq": 5,
+      "control": "MENU_OK",
+      "pressed": false
+    },
+    {
+      "tickMs": 4500,
+      "seq": 6,
+      "control": "ROTARY_CW",
+      "value": 1
+    },
+    {
+      "tickMs": 4540,
+      "seq": 7,
+      "control": "ROTARY_CW",
+      "value": 1
+    },
+    {
+      "tickMs": 4580,
+      "seq": 8,
+      "control": "ROTARY_CCW",
+      "value": 1
+    },
+    {
+      "tickMs": 4660,
+      "seq": 9,
+      "control": "VOLUME",
+      "value": 16
+    },
+    {
+      "tickMs": 4740,
+      "seq": 10,
+      "control": "VOLUME",
+      "value": 24
+    }
+  ]
+}

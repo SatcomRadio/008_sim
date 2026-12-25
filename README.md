@@ -107,9 +107,135 @@ Repeating with `build/m01/variant.bin` gives `0x00000035` with the same PC and s
 
 ## M02 UV008 simulator
 
-Open `docs/index.html` through either hosting mode. Select the firmware image locally; no firmware file is bundled with or uploaded by the page. The UI models the 18-key UV008 matrix plus PTT, SK1, SK2, and TOP side buttons. The rotary/volume knob is not yet modeled.
+Open `docs/index.html` through either hosting mode. Select the firmware image locally; no firmware file is bundled with or uploaded by the page. The UI models the 18-key UV008 matrix plus PTT, SK1, SK2, and TOP side buttons. M04 adds the synthesized rotary/volume control surface in the engine and session interfaces described below.
 
 In static mode the Wasm engine runs entirely in the browser. In local development mode with a native M02 executable, the Native QEMU engine streams frames and accepts input through the loopback API. Resetting either engine boots the last locally selected image again.
+
+## M04 deterministic scenarios, JSON CLI, and MCP
+
+M04 adds an input-authoritative replay format and two machine-readable interfaces in addition to the browser UI. All three interfaces use the same `uv008-m02` observation stream:
+
+```text
+UV008_INPUT <tickMs> <seq> <keyMask> <buttonMask> <rotarySteps> <volume>
+UV008_REG <tickMs> <seq> <NAME> <addr> <oldHex> <newHex>
+UV008_FRAME <tickMs> <seq> <n> <pixels> <nonzero> <crc32hash>
+```
+
+### Firmware location requirement
+
+No radio firmware is stored in this repository. Tests and examples expect the locally supplied `OpenDMR_UV008_v9.6.bin` outside the simulator repository, normally at:
+
+```text
+../../references/closed_opendmr/OpenDMR_UV008_v9.6.bin
+```
+
+relative to `submodule/simulator/` (in the reference checkout used for development, `/home/dbaselga/git/SDLC-template/references/closed_opendmr/OpenDMR_UV008_v9.6.bin`). The expected SHA-256 is `dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e`. Set `UV008_FIRMWARE_IMAGE=/path/to/OpenDMR_UV008_v9.6.bin` to override the test lookup. Do not copy the image into `submodule/simulator/`, `docs/`, or any checked-in fixture.
+
+### `uv008.scenario.v1` format
+
+A scenario is small JSON containing no firmware bytes:
+
+```json
+{
+  "schemaVersion": "uv008.scenario.v1",
+  "name": "example",
+  "initialState": { "mode": "reset" },
+  "seed": 0,
+  "stopTickMs": 3400,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "inputs": [
+    { "tickMs": 3000, "seq": 0, "control": "MENU_OK", "pressed": true },
+    { "tickMs": 3120, "seq": 1, "control": "MENU_OK", "pressed": false }
+  ]
+}
+```
+
+`inputs` are canonicalized by the integer pair `(tickMs, seq)`, which is also the deterministic tie-break for coincident inputs. Keypad and button events require explicit boolean `pressed`. `ROTARY_CW` and `ROTARY_CCW` use a positive integer detent `value` (default `1`), `VOLUME` uses integer `value` in `0..32`, and `POWER` uses boolean `pressed`. Known control names are the 18 keypad keys (`RIGHT`, `EXIT_BACK`, `KEY_3`, `KEY_6`, `KEY_9`, `HASH`, `UP`, `DOWN`, `KEY_2`, `KEY_5`, `KEY_8`, `KEY_0`, `LEFT`, `MENU_OK`, `KEY_1`, `KEY_4`, `KEY_7`, `STAR`), side buttons `PTT`, `SK1`, `SK2`, `TOP`, plus `POWER`, `ROTARY_CW`, `ROTARY_CCW`, and `VOLUME`.
+
+The schema validator rejects unknown controls, negative/non-integer ticks, out-of-range volume values, oversized JSON, and long hex/base64/blob-like embedded binary strings. `fixtures/m04/menu-ok-scenario.json` and `fixtures/m04/rotary-scenario.json` are reference scenarios; they contain no display images or firmware bytes.
+
+### JSON CLI
+
+Run from this repository. `replay` defaults to `--speed normal --engine native --icount-shift 4`:
+
+```sh
+node cli.mjs uv008 replay \
+  --image ../../references/closed_opendmr/OpenDMR_UV008_v9.6.bin \
+  --scenario fixtures/m04/menu-ok-scenario.json
+
+node cli.mjs uv008 replay \
+  --image ../../references/closed_opendmr/OpenDMR_UV008_v9.6.bin \
+  --scenario fixtures/m04/menu-ok-scenario.json \
+  --speed accelerated --engine native --icount-shift 4
+```
+
+The command writes exactly one JSON object to stdout and writes diagnostics only to stderr. Usage and validation failures write no stdout and exit nonzero. The result schema is `uv008.replay-result.v1` with `engine`, `speed`, `icountShift`, `scenarioFile` (the resolved absolute scenario path, or `null` for an inline MCP scenario), `stopTickMs`, `exitedCleanly`, `finalFrameHash`, `frameHashes`, `registerTransitions`, and the full canonical `events` array. Register transitions have `{tickMs, seq, name, addr, oldHex, newHex}`. Framebuffer pixels are not serialized; `events` contains the input/register/frame metadata carried by the observation stream.
+
+`inspect` runs the same deterministic replay internally at accelerated speed (which is bit-identical to normal speed when the shift is pinned) and folds the stream at one virtual tick:
+
+```sh
+node cli.mjs uv008 inspect \
+  --image ../../references/closed_opendmr/OpenDMR_UV008_v9.6.bin \
+  --scenario fixtures/m04/menu-ok-scenario.json \
+  --at-tick 3050 --engine native --icount-shift 4
+```
+
+Its `uv008.inspect-result.v1` object contains `tickMs`, `frameHash`, `controls`, and `registers`. Control state includes masks, rotary position, volume, nested `keys`/`buttons` maps, and direct boolean aliases such as `controls.MENU_OK`. Register values are lowercase eight-digit hex strings folded from the newest transition at or before the tick, with external-pin ports baselined at `0xffffffff` and data/control registers at `0x00000000`.
+
+The display-hash fields use a logical screen-update view. QEMU flushes framebuffer snapshots every 10 ms while the firmware is in the middle of drawing, so the raw `events` stream legitimately contains transitory partial-screen hashes. Contiguous flushes separated by no more than 100 ms are coalesced into one logical update; the update carries the final content hash and is considered to start at the first flush in that burst. `frameHashes` is the ordered first occurrence of those logical content hashes. For the MENU/OK fixture at icount shift 4 this is exactly:
+
+```text
+3b740900 -> e6614239 -> 861e13a1
+```
+
+These correspond to the startup notice, the post-MENU/OK screen, and the Quick Menu. The full uncoalesced flush sequence remains available in `events`.
+
+One matrix-scanning subtlety is important for `inspect`: a pressed key pulls its column low only while the firmware drives the matching row. At icount shift 4 the low and high `GPIO2_EXT_PORTA` transitions are both observed inside the same integer millisecond, so folding the newest completed transition at tick 3050 yields idle-high `0xffffffff` even though `controls.MENU_OK` is `true`. The press evidence is the repeated transition sequence `0xffffffff -> 0xfffbffff -> 0xffffffff` near tick 3000, not a stable low register value at millisecond granularity.
+
+### Stateful stdio MCP server
+
+Start the zero-dependency server with:
+
+```sh
+node src/mcp.mjs
+```
+
+It speaks newline-delimited JSON-RPC 2.0: each request or response is one complete JSON object on one line, with no embedded unescaped newlines. stdout carries only protocol messages; logging is confined to stderr. The server implements `initialize` (echoing a compatible requested `protocolVersion`), `notifications/initialized`, `ping`, `tools/list`, and `tools/call`. Tool results use MCP content format, for example `{content:[{type:"text",text:"<JSON string>"}]}`. Sessions are keyed by random UUIDs, each live session owns at most one QEMU process at a time, and stdin close/SIGTERM/SIGINT cleanly destroy sessions and child processes.
+
+Available tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `uv008_session_start` | `{imagePath, engine?, icountShift?}` boots a free-running paced machine and returns `{sessionId}`. |
+| `uv008_set_control` | `{sessionId, control, value}` applies live state. Use booleans for keypad/buttons/`POWER` (call once to press and again with `false` to release), positive detent counts for rotary controls, and integer `0..32` for `VOLUME`. A completed replay exits its engine at the scenario stop tick, so if the machine is no longer running the session is transparently re-booted into live paced mode first and the response carries `restartedLive: true` (the fresh boot restarts from reset; the completed replay record stays available through `uv008_get_timeline`/`uv008_get_registers`). |
+| `uv008_replay_scenario` | `{sessionId, scenario|scenarioPath, speed?}` terminates the live boot, runs a fresh deterministic replay to completion, stores the timeline in the session, and returns the replay summary without the full `events` array but with `eventCount` (`speed` defaults to `accelerated`). |
+| `uv008_get_registers` | `{sessionId}` returns current/latest values, decoded register details, and recent transitions. |
+| `uv008_get_timeline` | `{sessionId, sinceTickMs?}` returns canonical timeline events. |
+| `uv008_session_stop` | `{sessionId}` terminates the machine and returns a summary. |
+
+Example protocol lines (written to the server stdin, one per line) are:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"example","version":"1.0"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"uv008_session_start","arguments":{"imagePath":"/path/to/OpenDMR_UV008_v9.6.bin","engine":"native","icountShift":4}}}
+```
+
+### Determinism caveats and rotary/volume evidence
+
+The canonical cross-interface icount shift is **4**. The icount shift is not observationally neutral: shift 0 and shift 4 can produce different event counts, so comparisons across native/Wasm or normal/accelerated runs are meaningful only when the shift is pinned. With shift 4, paced/normal and accelerated native runs produce byte-identical canonical event arrays, and native and in-process Wasm runs produce identical arrays. Wasm is much slower in wall-clock time (tens of seconds even for a short boot-to-MENU/OK replay), so automated tests use a shortened inline scenario for cross-engine equality.
+
+The rotary encoder model drives quadrature bits 13/14 of `GPIO0_EXT_PORTA`. A clockwise detent produces the bit-level sequence `11 -> 10 -> 00 -> 01 -> 11` (`0xffffffff -> 0xffffdfff -> 0xffff9fff -> 0xffffbfff -> 0xffffffff`); counter-clockwise is mirrored. `VOLUME` changes are visible as input echoes, but `OpenDMR_UV008_v9.6` does not perform post-boot ADC channel-0 conversions, so `ADC_DATA_AB` not changing after volume input is known firmware behavior rather than a replay failure.
+
+Run the M04 tests with:
+
+```sh
+UV008_FIRMWARE_IMAGE=/path/to/OpenDMR_UV008_v9.6.bin node --test test/m04-replay-cli-mcp.test.mjs
+```
+
+If the firmware image is absent, the hardware-dependent tests are skipped with an explicit message.
 
 ## QEMU source builds and provenance
 
