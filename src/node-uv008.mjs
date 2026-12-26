@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker as NodeWorker } from 'node:worker_threads';
+import { makeBoardBootFixture, parseFmTxBoardLine } from './fm-tx-validation.mjs';
 
 /**
  * Node.js UV008 engine adapters for createSimulatorSession.
@@ -212,6 +213,7 @@ function normalizeStopTick(stopTickMs) {
 function createEventHub() {
   const listeners = {
     input: new Set(),
+    board: new Set(),
     register: new Set(),
     frame: new Set(),
     status: new Set(),
@@ -238,6 +240,7 @@ function createEventHub() {
   return {
     emit,
     onInput: callback => on('input', callback),
+    onBoard: callback => on('board', callback),
     onRegister: callback => on('register', callback),
     onFrame: callback => on('frame', callback),
     onStatus: callback => on('status', callback),
@@ -283,6 +286,11 @@ export function createNativeUv008Adapter({
   let lastOptions = {};
 
   function emitObservation(record, line) {
+    if (line.startsWith('UV008_BOARD ')) {
+      const board = parseFmTxBoardLine(line);
+      if (board) hub.emit('board', board);
+      return;
+    }
     const event = parseUv008ObservationLine(line);
     if (!event) return;
     if (event.type === 'frame') {
@@ -342,6 +350,7 @@ export function createNativeUv008Adapter({
     const image = normalizeImageBytes(imageBytes);
     const schedule = normalizeScheduleText(options.schedule);
     const stopTickMs = normalizeStopTick(options.stopTickMs);
+    const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase);
     if (current) await terminateNativeRecord(current);
     if (destroyed) throw new Error('native UV008 adapter has been destroyed');
     try {
@@ -379,6 +388,35 @@ export function createNativeUv008Adapter({
         UV008_INPUT_PATH: inputPath,
         UV008_FB_BIN_PATH: fbPath,
       };
+      delete env.UV008_TRX_PROFILE;
+      delete env.UV008_FLASH_SEED_PATH;
+      delete env.UV008_MIC_FIXTURE_PATH;
+      delete env.UV008_ANALOG_FIXTURE_PATH;
+      delete env.UV008_M17_RX_PATH;
+      delete env.UV008_M17_TX;
+      delete env.UV008_TRX_TRACE;
+      delete env.UV008_FLASH_TRACE;
+      delete env.UV008_MMIO_TRACE;
+      if (fmTx) {
+        env.UV008_TRX_PROFILE = fmTx.profile;
+        if (fmTx.mic) {
+          env.UV008_MIC_FIXTURE_PATH = join(tmpDir, 'mic-fixture');
+          writeFileSync(env.UV008_MIC_FIXTURE_PATH, fmTx.mic);
+        }
+        if (fmTx.analog) {
+          env.UV008_ANALOG_FIXTURE_PATH = join(tmpDir, 'analog-fixture');
+          writeFileSync(env.UV008_ANALOG_FIXTURE_PATH, fmTx.analog);
+        }
+        if (fmTx.m17Rx) {
+          env.UV008_M17_RX_PATH = join(tmpDir, 'm17-rx');
+          writeFileSync(env.UV008_M17_RX_PATH, fmTx.m17Rx);
+        }
+        if (fmTx.m17Tx) env.UV008_M17_TX = '1';
+        if (fmTx.flash) {
+          env.UV008_FLASH_SEED_PATH = join(tmpDir, 'flash-seed');
+          writeFileSync(env.UV008_FLASH_SEED_PATH, fmTx.flash);
+        }
+      }
       if (schedule !== undefined) env.UV008_SCHEDULE_PATH = schedulePath;
       if (stopTickMs !== undefined) env.UV008_STOP_TICK = String(stopTickMs);
 
@@ -455,6 +493,7 @@ export function createNativeUv008Adapter({
     destroy,
     setInput,
     onInput: hub.onInput,
+    onBoard: hub.onBoard,
     onRegister: hub.onRegister,
     onFrame: hub.onFrame,
     onStatus: hub.onStatus,
@@ -577,6 +616,11 @@ export function createWasmUv008Adapter({
   let lastOptions = {};
 
   function emitWasmObservation(record, line) {
+    if (line.startsWith('UV008_BOARD ')) {
+      const board = parseFmTxBoardLine(line);
+      if (board) hub.emit('board', board);
+      return;
+    }
     const event = parseUv008ObservationLine(line);
     if (!event) return;
     if (event.type === 'frame' && record.fs) {
@@ -634,6 +678,7 @@ export function createWasmUv008Adapter({
     const image = normalizeImageBytes(imageBytes);
     const schedule = normalizeScheduleText(options.schedule);
     const stopTickMs = normalizeStopTick(options.stopTickMs);
+    const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase);
     if (current) await terminateWasmRecord(current);
     if (destroyed) throw new Error('Wasm UV008 adapter has been destroyed');
 
@@ -680,6 +725,14 @@ export function createWasmUv008Adapter({
         instance.FS.writeFile('/uv008-input', record.pendingInputLine);
         if (schedule !== undefined) instance.FS.writeFile('/uv008-schedule', schedule);
         if (stopTickMs !== undefined) instance.FS.writeFile('/uv008-stop-tick', `${stopTickMs}\n`);
+        if (fmTx) {
+          instance.FS.writeFile('/uv008-fm-profile-v1', '1');
+          if (fmTx.mic) instance.FS.writeFile('/uv008-mic-fixture', fmTx.mic);
+          if (fmTx.analog) instance.FS.writeFile('/uv008-analog-fixture', fmTx.analog);
+          if (fmTx.m17Rx) instance.FS.writeFile('/uv008-m17-rx', fmTx.m17Rx);
+          if (fmTx.m17Tx) instance.FS.writeFile('/uv008-m17-tx', '1');
+          if (fmTx.flash) instance.FS.writeFile('/uv008-flash-seed', fmTx.flash);
+        }
       }],
       print(line) {
         emitWasmObservation(record, line);
@@ -768,6 +821,7 @@ export function createWasmUv008Adapter({
     destroy,
     setInput,
     onInput: hub.onInput,
+    onBoard: hub.onBoard,
     onRegister: hub.onRegister,
     onFrame: hub.onFrame,
     onStatus: hub.onStatus,

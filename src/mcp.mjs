@@ -96,7 +96,7 @@ const toolDefinitions = Object.freeze([
   },
   {
     name: 'uv008_get_timeline',
-    description: 'Return canonical input/register/frame timeline events for a session, optionally filtered by start tick',
+    description: 'Return canonical input/register/frame timeline events, firmware FM TX validation when available, and any legacy PTT preview (not firmware validation) for a session, optionally bounded by start and end ticks',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -104,6 +104,7 @@ const toolDefinitions = Object.freeze([
       properties: {
         sessionId: sessionIdSchema,
         sinceTickMs: { type: 'integer', minimum: 0 },
+        throughTickMs: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -346,6 +347,8 @@ async function uv008ReplayScenario(args) {
     stopTickMs: replay.stopTickMs,
     events: replay.events,
     exit: replay.exit,
+    transmit: replay.transmit,
+    validation: replay.validation,
   });
   record.liveRunning = false;
   record.lastReplay = {
@@ -389,18 +392,38 @@ async function uv008GetTimeline(args) {
   if (sinceTickMs !== undefined && (!Number.isSafeInteger(sinceTickMs) || sinceTickMs < 0)) {
     throw new RangeError('sinceTickMs must be a non-negative integer');
   }
+  const throughTickMs = args.throughTickMs;
+  if (throughTickMs !== undefined && (!Number.isSafeInteger(throughTickMs) || throughTickMs < 0)) {
+    throw new RangeError('throughTickMs must be a non-negative integer');
+  }
+  if (sinceTickMs !== undefined && throughTickMs !== undefined && sinceTickMs > throughTickMs) {
+    throw new RangeError('sinceTickMs must be less than or equal to throughTickMs');
+  }
   const events = canonicalEventsForRecord(record)
     .filter(event => sinceTickMs === undefined ||
       !Number.isInteger(event.tickMs) ||
-      event.tickMs >= sinceTickMs);
-  return {
+      event.tickMs >= sinceTickMs)
+    .filter(event => throughTickMs === undefined ||
+      !Number.isInteger(event.tickMs) ||
+      event.tickMs <= throughTickMs);
+  const result = {
     sessionId: record.sessionId,
     sinceTickMs: sinceTickMs ?? null,
+    throughTickMs: throughTickMs ?? null,
     liveRunning: record.liveRunning,
     replayed: record.lastReplay !== null,
     eventCount: events.length,
     events,
   };
+  // The saved session projection is evaluated at the requested tick instead of
+  // trimming a previously serialized tail, so rows beyond that tick cannot leak.
+  const transmit = record.session.getTransmit({
+    throughTickMs: throughTickMs ?? record.lastReplay?.result.stopTickMs ?? undefined,
+  });
+  if (transmit) result.transmit = transmit;
+  const validation = record.session.getValidation({ throughTickMs });
+  if (validation) result.validation = validation;
+  return result;
 }
 
 async function uv008SessionStop(args) {

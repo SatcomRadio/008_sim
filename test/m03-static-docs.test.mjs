@@ -19,7 +19,8 @@ test('docs/index.html is the UV008 simulator entry point', () => {
   for (const expected of [
     'id="lcd"', 'id="boot"', 'id="reset"', 'id="status"', 'id="metrics"',
     'id="image"', 'id="engine"', 'id="key-menu"', 'id="btn-ptt"',
-    'src="./coi-serviceworker.js"', 'src="./m02.mjs"',
+    'id="tx-waterfall"', 'id="tx-audio-lane"', 'id="mic-enable"', 'id="tx-center"', 'id="tx-sensitivity"',
+    'src="./coi-serviceworker.js"', 'src="./m02.mjs"', 'no real RF is emitted',
     'href="./m01.html"', 'href="./NOTICE.md"',
   ]) {
     assert.ok(html.includes(expected), `missing ${expected}`);
@@ -82,8 +83,10 @@ test('all static module, script, worker, and asset URL references resolve inside
       }
     }
     if (!generated) {
-      for (const match of text.matchAll(/["']([^"']*\.\.\/[^"']*)["']/g)) {
-        if (!/^(?:data:|https?:)/.test(match[1])) failures.push(`${path}: parent traversal ${match[1]}`);
+      for (const [, reference] of text.matchAll(/["']([^"'\r\n]*\.\.\/[^"'\r\n]*)["']/g)) {
+        const m02Adapter = ['bridge.mjs', 'worker.mjs'].some(name => path === join(root, 'runtime/m02', name));
+        if (m02Adapter && reference === '../m04/fm-tx-validation.mjs') continue;
+        if (!/^(?:data:|https?:)/.test(reference)) failures.push(`${path}: parent traversal ${reference}`);
       }
     }
   }

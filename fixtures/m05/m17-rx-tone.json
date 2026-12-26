@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "uv008.scenario.v3",
+  "name": "m05-firmware-m17-rx-tone",
+  "initialState": { "mode": "reset" },
+  "seed": 0,
+  "stopTickMs": 9800,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "validation": { "profile": "uv008-v9.6-control-v1", "caseId": "m17-rx-tone" },
+  "inputs": [
+    { "tickMs": 3000, "seq": 0, "control": "MENU_OK", "pressed": true },
+    { "tickMs": 3130, "seq": 1, "control": "MENU_OK", "pressed": false },
+    { "tickMs": 3780, "seq": 2, "control": "STAR", "pressed": true },
+    { "tickMs": 3910, "seq": 3, "control": "STAR", "pressed": false },
+    { "tickMs": 4150, "seq": 4, "control": "DOWN", "pressed": true },
+    { "tickMs": 4280, "seq": 5, "control": "DOWN", "pressed": false },
+    { "tickMs": 4520, "seq": 6, "control": "MENU_OK", "pressed": true },
+    { "tickMs": 4650, "seq": 7, "control": "MENU_OK", "pressed": false },
+    { "tickMs": 4900, "seq": 8, "control": "DOWN", "pressed": true },
+    { "tickMs": 5030, "seq": 9, "control": "DOWN", "pressed": false },
+    { "tickMs": 5200, "seq": 10, "control": "DOWN", "pressed": true },
+    { "tickMs": 5330, "seq": 11, "control": "DOWN", "pressed": false },
+    { "tickMs": 5500, "seq": 12, "control": "DOWN", "pressed": true },
+    { "tickMs": 5630, "seq": 13, "control": "DOWN", "pressed": false },
+    { "tickMs": 5900, "seq": 14, "control": "LEFT", "pressed": true },
+    { "tickMs": 6850, "seq": 15, "control": "LEFT", "pressed": false },
+    { "tickMs": 7250, "seq": 16, "control": "MENU_OK", "pressed": true },
+    { "tickMs": 7380, "seq": 17, "control": "MENU_OK", "pressed": false }
+  ]
+}

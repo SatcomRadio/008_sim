@@ -8,6 +8,7 @@ import {
   normalizeScenario,
 } from './scenario.mjs';
 import { createSimulatorSession } from './session.mjs';
+import { FM_TX_SCENARIO_VERSION } from './fm-tx-validation.mjs';
 
 /**
  * Machine-readable UV008 replay helpers used by both the JSON CLI and the
@@ -350,6 +351,8 @@ export function buildReplayResult({
   stopTickMs,
   events,
   exit,
+  transmit = null,
+  validation = null,
 }) {
   const canonicalEvents = canonicalizeObservationEvents(events);
   const frameUpdates = collapseFrameUpdates(canonicalEvents);
@@ -357,7 +360,7 @@ export function buildReplayResult({
     exit.code === 0 &&
     (exit.signal === null || exit.signal === undefined) &&
     exit.forced !== true;
-  return {
+  const result = {
     schemaVersion: REPLAY_RESULT_SCHEMA_VERSION,
     engine,
     speed,
@@ -370,6 +373,11 @@ export function buildReplayResult({
     registerTransitions: registerTransitionsFromEvents(canonicalEvents),
     events: canonicalEvents,
   };
+  // Keep legacy v1 output byte-shape unchanged: the additive M05 projection is
+  // present only for modeled sessions/scenarios.
+  if (transmit !== null && transmit !== undefined) result.transmit = transmit;
+  if (validation) result.validation = validation;
+  return result;
 }
 
 /**
@@ -387,6 +395,7 @@ export async function runUv008Replay({
   speed = 'normal',
   icountShift = DEFAULT_ICOUNT_SHIFT,
   timeoutMs = DEFAULT_REPLAY_TIMEOUT_MS,
+  transmitThroughTickMs = undefined,
 } = {}) {
   validateEngine(engine);
   validateSpeed(speed);
@@ -416,12 +425,17 @@ export async function runUv008Replay({
   const adapter = createNodeUv008Session({ engine });
   const session = createSimulatorSession(adapter);
   try {
-    await session.boot(image, { icountShift, paced: false });
+    const validationReplay = scenarioObject.schemaVersion === FM_TX_SCENARIO_VERSION;
+    if (!validationReplay) await session.boot(image, { icountShift, paced: false });
     const replay = await session.replayScenario(scenarioObject, {
       speed,
       icountShift,
       timeoutMs,
+      ...(validationReplay ? { imageBytes: image } : {}),
     });
+    const transmit = transmitThroughTickMs === undefined
+      ? replay.transmit
+      : session.getTransmit({ throughTickMs: transmitThroughTickMs });
     return buildReplayResult({
       engine,
       speed,
@@ -431,6 +445,8 @@ export async function runUv008Replay({
       stopTickMs: replay.stopTickMs,
       events: replay.events,
       exit: replay.exit,
+      transmit,
+      validation: transmitThroughTickMs === undefined ? replay.validation : session.getValidation({ throughTickMs: transmitThroughTickMs }),
     });
   } finally {
     await session.destroy();
@@ -438,16 +454,19 @@ export async function runUv008Replay({
 }
 
 /** Build the public uv008.inspect-result.v1 object for a canonical event stream. */
-export function buildInspectResult(events, tickMs) {
+export function buildInspectResult(events, tickMs, { transmit = null, validation = null } = {}) {
   validateTick(tickMs, 'at-tick');
   const canonicalEvents = canonicalizeObservationEvents(events);
-  return {
+  const result = {
     schemaVersion: INSPECT_RESULT_SCHEMA_VERSION,
     tickMs,
     frameHash: frameHashAtTick(canonicalEvents, tickMs),
     controls: foldControlsAtTick(canonicalEvents, tickMs),
     registers: foldRegistersAtTick(canonicalEvents, tickMs),
   };
+  if (transmit !== null && transmit !== undefined) result.transmit = transmit;
+  if (validation) result.validation = validation;
+  return result;
 }
 
 function parseNonNegativeIntegerOption(text, label) {
@@ -534,8 +553,9 @@ export async function executeUv008Command(args) {
       speed: 'accelerated',
       engine,
       icountShift,
+      transmitThroughTickMs: atTick,
     });
-    return buildInspectResult(replay.events, atTick);
+    return buildInspectResult(replay.events, atTick, { transmit: replay.transmit, validation: replay.validation });
   }
   throw new Uv008CliError(`unknown uv008 subcommand "${subcommand}"\n${UV008_CLI_USAGE}`);
 }

@@ -1,3 +1,5 @@
+import { makeBoardBootFixture, parseFmTxBoardLine } from '../m04/fm-tx-validation.mjs';
+
 function copyBytes(bytes) {
   if (bytes instanceof Uint8Array) return new Uint8Array(bytes);
   if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes.slice(0));
@@ -31,6 +33,7 @@ function encodeBase64(bytes) {
 function createCallbackHub(initial = {}) {
   const listeners = {
     input: new Set(),
+    board: new Set(),
     register: new Set(),
     frame: new Set(),
     status: new Set(),
@@ -68,6 +71,7 @@ function createCallbackHub(initial = {}) {
   return {
     emit,
     onInput: callback => on('input', callback),
+    onBoard: callback => on('board', callback),
     onRegister: callback => on('register', callback),
     onFrame: callback => on('frame', callback),
     onStatus: callback => on('status', callback),
@@ -94,7 +98,7 @@ function normalizeInputUpdate(current, first, second) {
 
 function bootOptionPayload(options = {}) {
   const payload = {};
-  for (const name of ['schedule', 'stopTickMs', 'icountShift', 'paced']) {
+  for (const name of ['schedule', 'stopTickMs', 'icountShift', 'paced', 'fmTxCase']) {
     if (options[name] !== undefined) payload[name] = options[name];
   }
   return payload;
@@ -172,10 +176,43 @@ export function createUv008Session({
   let hasBooted = false;
   let workerExited = false;
   let inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
+  let micMailbox = null;
+  let micGeneration = 0;
+  const liveMicBoots = new WeakMap();
+
+  function writeMicGate(open) {
+    if (!micMailbox) return false;
+    Atomics.store(micMailbox, 0, 0);
+    for (let index = 4; index <= 43; index++) {
+      Atomics.store(micMailbox, index, 0);
+    }
+    micGeneration = (micGeneration + 2) >>> 0;
+    if (micGeneration === 0) micGeneration = 2;
+    if (open === true) Atomics.store(micMailbox, 0, micGeneration);
+    return true;
+  }
+
+  function closeAndClearMicMailbox() {
+    writeMicGate(false);
+    micMailbox = null;
+  }
+
+  function acceptLiveMicReady(message) {
+    const { buffer, offset } = message;
+    if (typeof SharedArrayBuffer !== 'function' || !(buffer instanceof SharedArrayBuffer) ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset % 4 !== 0 ||
+        offset + 192 > buffer.byteLength) {
+      return;
+    }
+    closeAndClearMicMailbox();
+    micMailbox = new Int32Array(buffer, offset, 48);
+  }
 
   function spawn() {
-    worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
-    worker.addEventListener('message', event => {
+    const spawnedWorker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
+    worker = spawnedWorker;
+    spawnedWorker.addEventListener('message', event => {
+      if (spawnedWorker !== worker) return;
       const message = event.data;
       if (!message || typeof message !== 'object') return;
       if (message.type === 'frame') {
@@ -184,23 +221,30 @@ export function createUv008Session({
         hub.emit('input', message);
       } else if (message.type === 'register') {
         hub.emit('register', enrichObservationPayload('register', message));
+      } else if (message.type === 'board') {
+        hub.emit('board', message.board);
+      } else if (message.type === 'live-mic-ready') {
+        if (liveMicBoots.get(spawnedWorker) === true) acceptLiveMicReady(message);
       } else if (message.type === 'status') {
         hub.emit('status', message.message ?? 'worker status');
       } else if (message.type === 'error') {
         hub.emit('error', message.message ?? 'UV008 worker error');
       } else if (message.type === 'exited') {
+        closeAndClearMicMailbox();
         hasBooted = false;
         workerExited = true;
         inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
         hub.emit('exit', message);
       }
     });
-    worker.addEventListener('error', event => {
+    spawnedWorker.addEventListener('error', event => {
+      if (spawnedWorker !== worker) return;
       hub.emit('error', event.message || 'UV008 worker error');
     });
   }
 
   function restartWorker() {
+    closeAndClearMicMailbox();
     worker?.terminate();
     spawn();
     hasBooted = false;
@@ -214,12 +258,15 @@ export function createUv008Session({
     lastBootOptions = { ...options };
     if (hasBooted || workerExited) restartWorker();
     const image = copyBytes(lastImage);
+    const bootWorker = worker;
     const message = {
       type: 'boot',
       image,
       ...bootOptionPayload(options),
+      ...(options.liveFmMic === true ? { liveFmMic: true } : {}),
     };
-    worker.postMessage(message, [image.buffer]);
+    liveMicBoots.set(bootWorker, options.liveFmMic === true);
+    bootWorker.postMessage(message, [image.buffer]);
     hasBooted = true;
     hub.emit('status', 'booting');
   }
@@ -238,12 +285,43 @@ export function createUv008Session({
       boot(lastImage, lastBootOptions);
       hub.emit('status', 'reset');
     },
+    setMicGate(open) {
+      return writeMicGate(open === true);
+    },
+    pushMicBlock(samples) {
+      if (!(samples instanceof Int16Array)) throw new TypeError('microphone samples must be an Int16Array');
+      if (samples.length !== 160) throw new RangeError('microphone block must contain 160 samples');
+      if (!micMailbox) return false;
+      const generation = Atomics.load(micMailbox, 0);
+      const sequence = Atomics.load(micMailbox, 1);
+      if (!generation || (generation & 1) || Atomics.load(micMailbox, 3) !== 1 ||
+          sequence !== Atomics.load(micMailbox, 2)) {
+        return false;
+      }
+      for (let index = 0; index < 40; index++) {
+        const sample = index * 4;
+        const first = Math.trunc((samples[sample] + samples[sample + 1]) / 2);
+        const second = Math.trunc((samples[sample + 2] + samples[sample + 3]) / 2);
+        Atomics.store(micMailbox, 4 + index, (first & 0xffff) | (second << 16));
+      }
+      Atomics.store(micMailbox, 1, (sequence + 1) | 0);
+      return true;
+    },
+    getMicPortState() {
+      return {
+        ready: Boolean(micMailbox),
+        active: Boolean(micMailbox && Atomics.load(micMailbox, 3)),
+        consumedBlocks: micMailbox ? Atomics.load(micMailbox, 44) >>> 0 : 0,
+      };
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      closeAndClearMicMailbox();
       worker.terminate();
     },
     onInput: hub.onInput,
+    onBoard: hub.onBoard,
     onRegister: hub.onRegister,
     onFrame: hub.onFrame,
     onStatus: hub.onStatus,
@@ -307,6 +385,12 @@ export function createUv008NativeSession({
         if (payload) hub.emit(name, enrichObservationPayload(name, payload));
       });
     }
+    events.addEventListener('board', event => {
+      if (destroyed) return;
+      const payload = parseJsonEvent(event, 'board');
+      const board = parseFmTxBoardLine(payload?.line);
+      if (board) hub.emit('board', board);
+    });
     events.addEventListener('status', event => {
       if (destroyed) return;
       const status = parseJsonEvent(event, 'status');
@@ -350,7 +434,8 @@ export function createUv008NativeSession({
     const replacingRunningEngine = nativeRunning;
     if (replacingRunningEngine) suppressReplacementExit = true;
     try {
-      const useJsonBoot = Object.prototype.hasOwnProperty.call(options, 'schedule');
+      const useJsonBoot = Object.hasOwn(options, 'schedule') || options.fmTxCase !== undefined;
+      const fixture = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase);
       const response = useJsonBoot
         ? await fetch('/api/m02/boot', {
           method: 'POST',
@@ -358,6 +443,7 @@ export function createUv008NativeSession({
           body: JSON.stringify({
             imageB64: encodeBase64(lastImage),
             ...bootOptionPayload(options),
+            ...(fixture ? { fmMicB64: fixture.mic ? encodeBase64(fixture.mic) : null, fmAnalogB64: fixture.analog ? encodeBase64(fixture.analog) : null, fmM17RxB64: fixture.m17Rx ? encodeBase64(fixture.m17Rx) : null, fmFlashB64: fixture.flash ? encodeBase64(fixture.flash) : null } : {}),
           }),
         })
         : await fetch('/api/m02/boot', {
@@ -410,6 +496,7 @@ export function createUv008NativeSession({
       fetch('/api/m02/stop', { method: 'POST', keepalive: true }).catch(() => {});
     },
     onInput: hub.onInput,
+    onBoard: hub.onBoard,
     onRegister: hub.onRegister,
     onFrame: hub.onFrame,
     onStatus: hub.onStatus,

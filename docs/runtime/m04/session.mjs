@@ -1,11 +1,26 @@
 import {
   SCENARIO_SCHEMA_VERSION,
+  SCENARIO_SCHEMA_VERSION_V2,
   buttonControlMasks,
   controlKinds,
   keypadControlMasks,
   normalizeScenario,
   scenarioToScheduleLines,
 } from './scenario.mjs';
+import { assessBoardValidation, boardValidationStop, FM_TX_SCENARIO_VERSION, FM_TX_BOARD_LIMIT } from './fm-tx-validation.mjs';
+import {
+  TX_AUDIO_BLOCK_MS,
+  TX_AUDIO_BLOCK_SAMPLES,
+  TX_AUDIO_SAMPLE_RATE_HZ,
+  summarizeTxAudioFixtureBlock,
+} from './tx-audio.mjs';
+import {
+  TX_MAX_ROWS,
+  TX_ROW_INTERVAL_MS,
+  copyTxConfig,
+  projectTxBins,
+  validateTxConfig,
+} from './tx-model.mjs';
 
 /**
  * Engine-agnostic stateful UV008 simulator session.
@@ -48,6 +63,8 @@ const DATA_OR_CONTROL_BASELINE = 0x00000000;
 const DIAGNOSTIC_CAP = 1024;
 const DEFAULT_REPLAY_TIMEOUT_MS = 180000;
 const FRAME_BYTES = 160 * 128 * 2;
+const TRANSMIT_CONFIG_LIVE = 'live';
+const TRANSMIT_CONFIG_SCENARIO = 'scenario';
 
 function baselineForRegister(name) {
   return name.endsWith('_EXT_PORTA') ? EXT_PORT_BASELINE : DATA_OR_CONTROL_BASELINE;
@@ -385,6 +402,19 @@ export function createSimulatorSession(adapter) {
   let lastExit = null;
   let replayState = null;
   const frameDataByHash = new Map();
+  let liveTransmitConfig = null;
+  let transmitConfig = null;
+  let transmitConfigSource = null;
+  let transmitReplayStopTickMs = null;
+  let transmitFrozen = false;
+  let transmitPttObservedActive = false;
+  let transmitPttActive = false;
+  let transmitTransitions = [];
+  let transmitBursts = [];
+  let validationCase = null;
+  let validationBoard = [];
+  let validationOverflow = false;
+  let validationFinished = false;
 
   function ensureAlive() {
     if (destroyed) throw new Error('UV008 simulator session has been destroyed');
@@ -441,6 +471,165 @@ export function createSimulatorSession(adapter) {
     }
   }
 
+  function copyTransmitConfig(config) {
+    return config ? copyTxConfig(config) : null;
+  }
+
+  function resetTransmitHistory() {
+    transmitPttObservedActive = false;
+    transmitPttActive = false;
+    transmitTransitions = [];
+    transmitBursts = [];
+  }
+
+  function setTransmitSessionConfig(config, source, stopTickMs = null) {
+    transmitConfig = copyTransmitConfig(config);
+    transmitConfigSource = transmitConfig ? source : null;
+    transmitReplayStopTickMs = stopTickMs;
+    transmitFrozen = false;
+  }
+
+  function closeTransmitBurstAt(tickMs) {
+    const burst = transmitBursts.findLast?.(item => item.endTickMs === undefined) ??
+      [...transmitBursts].reverse().find(item => item.endTickMs === undefined);
+    if (burst) burst.endTickMs = tickMs;
+  }
+
+  function closeTransmitAtStop() {
+    if (!transmitConfig || transmitReplayStopTickMs === null) return;
+    if (transmitPttActive) {
+      transmitTransitions.push({
+        tickMs: transmitReplayStopTickMs,
+        inputSeq: null,
+        active: false,
+      });
+      transmitPttActive = false;
+      closeTransmitBurstAt(transmitReplayStopTickMs);
+    }
+  }
+
+  function observeTransmitInput(event) {
+    if (event.type !== 'input' || !Number.isInteger(event.tickMs) || transmitFrozen) return;
+    const pressed = (uint32(event.buttonMask) & buttonControlMasks.PTT) !== 0;
+    if (pressed === transmitPttObservedActive) return;
+    transmitPttObservedActive = pressed;
+    if (!transmitConfig) return;
+    if (pressed === transmitPttActive) return;
+    transmitPttActive = pressed;
+    transmitTransitions.push({
+      tickMs: event.tickMs,
+      inputSeq: integerOrNull(event.seq),
+      active: pressed,
+    });
+    if (pressed) {
+      transmitBursts.push({
+        startTickMs: event.tickMs,
+        startInputSeq: integerOrNull(event.seq),
+        config: copyTransmitConfig(transmitConfig),
+        endTickMs: undefined,
+      });
+    } else {
+      closeTransmitBurstAt(event.tickMs);
+    }
+  }
+
+  function effectiveTransmitHistory(targetTick) {
+    const transitions = transmitTransitions.map(transition => ({ ...transition }));
+    const bursts = transmitBursts.map(burst => ({
+      ...burst,
+      config: copyTransmitConfig(burst.config),
+    }));
+    if (transmitConfig && transmitReplayStopTickMs !== null &&
+        transmitPttActive && targetTick >= transmitReplayStopTickMs) {
+      transitions.push({
+        tickMs: transmitReplayStopTickMs,
+        inputSeq: null,
+        active: false,
+      });
+      const open = bursts.findLast?.(item => item.endTickMs === undefined) ??
+        [...bursts].reverse().find(item => item.endTickMs === undefined);
+      if (open) open.endTickMs = transmitReplayStopTickMs;
+    }
+    return { transitions, bursts };
+  }
+
+  function transmitRowShape(burst, tickMs) {
+    const projection = projectTxBins(burst.config);
+    return {
+      tickMs,
+      burstStartTickMs: burst.startTickMs,
+      centerHz: burst.config.centerHz,
+      bandwidthHz: burst.config.bandwidthHz,
+      relativePower: burst.config.relativePower,
+      bins: Array.from(projection.levels),
+    };
+  }
+
+  function transmitRowCount(burst, targetTick) {
+    if (!burst.config || burst.startTickMs > targetTick) return 0;
+    const configuredEnd = burst.endTickMs ?? targetTick + 1;
+    const end = Math.min(configuredEnd, targetTick + 1);
+    return Math.max(0, Math.ceil((end - burst.startTickMs) / TX_ROW_INTERVAL_MS));
+  }
+
+  function transmitRowsThrough(bursts, targetTick, maxRows) {
+    const totalRows = bursts.reduce((total, burst) => total + transmitRowCount(burst, targetTick), 0);
+    let skipRows = Math.max(0, totalRows - maxRows);
+    const rows = [];
+    for (const burst of bursts) {
+      const count = transmitRowCount(burst, targetTick);
+      if (skipRows >= count) {
+        skipRows -= count;
+        continue;
+      }
+      for (let index = skipRows; index < count; index++) {
+        rows.push(transmitRowShape(burst, burst.startTickMs + index * TX_ROW_INTERVAL_MS));
+      }
+      skipRows = 0;
+    }
+    return rows;
+  }
+
+  function transmitAudioBlockCount(burst, targetTick) {
+    if (!burst.config?.audioFixtureId || burst.startTickMs > targetTick) return 0;
+    const limit = Math.min(targetTick, burst.endTickMs ?? targetTick);
+    return Math.max(0, Math.floor((limit - burst.startTickMs) / TX_AUDIO_BLOCK_MS));
+  }
+
+  function transmitAudioThrough(bursts, targetTick, maxRows) {
+    const fixtureSummary = summarizeTxAudioFixtureBlock();
+    const totalBlocks = bursts.reduce((total, burst) => total + transmitAudioBlockCount(burst, targetTick), 0);
+    let skipBlocks = Math.max(0, totalBlocks - maxRows);
+    const blocks = [];
+    for (const burst of bursts) {
+      const count = transmitAudioBlockCount(burst, targetTick);
+      if (skipBlocks >= count) {
+        skipBlocks -= count;
+        continue;
+      }
+      for (let index = skipBlocks; index < count; index++) {
+        blocks.push({
+          tickMs: burst.startTickMs + index * TX_AUDIO_BLOCK_MS,
+          burstStartTickMs: burst.startTickMs,
+          fixtureId: burst.config.audioFixtureId,
+          sampleCount: fixtureSummary.sampleCount,
+          peakAbs: fixtureSummary.peakAbs,
+        });
+      }
+      skipBlocks = 0;
+    }
+    return {
+      fixtureId: transmitConfig?.audioFixtureId ?? null,
+      sampleRateHz: TX_AUDIO_SAMPLE_RATE_HZ,
+      blockMs: TX_AUDIO_BLOCK_MS,
+      blockSamples: TX_AUDIO_BLOCK_SAMPLES,
+      blocks,
+      blockCount: blocks.length,
+      sampleCount: blocks.reduce((total, block) => total + block.sampleCount, 0),
+      peakAbs: blocks.reduce((peak, block) => Math.max(peak, block.peakAbs), 0),
+    };
+  }
+
   function clearBootState() {
     timelineEvents = [];
     frames = [];
@@ -451,6 +640,10 @@ export function createSimulatorSession(adapter) {
     lastExit = null;
     controlState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
     lastEngineInputState = { ...controlState };
+    resetTransmitHistory();
+    validationBoard = [];
+    validationOverflow = false;
+    validationFinished = false;
   }
 
   function copyTimelineEvent(event) {
@@ -475,9 +668,13 @@ export function createSimulatorSession(adapter) {
     state.finished = true;
     clearTimeout(state.timer);
     replayState = null;
+    closeTransmitAtStop();
+    transmitFrozen = true;
+    validationFinished = reason === 'exit' && exit?.code === 0 && exit.forced !== true;
     const timeline = api.getTimeline();
+    const transmit = api.getTransmit({ throughTickMs: state.stopTickMs });
     state.resolve({
-      schemaVersion: SCENARIO_SCHEMA_VERSION,
+      schemaVersion: state.scenario.schemaVersion,
       scenario: state.scenario,
       speed: state.speed,
       icountShift: state.icountShift,
@@ -489,6 +686,8 @@ export function createSimulatorSession(adapter) {
       timeline,
       registers: api.getRegisters(state.stopTickMs),
       finalFrame: api.getFrame(state.stopTickMs),
+      transmit,
+      ...(validationCase ? { validation: getValidation({ throughTickMs: state.stopTickMs }) } : {}),
       schedule: [...state.scheduleLines],
       scheduleText: state.scheduleText,
     });
@@ -505,6 +704,12 @@ export function createSimulatorSession(adapter) {
 
   function handleExit(payload) {
     lastExit = typeof payload === 'number' ? { type: 'exited', code: payload } : payload;
+    if (!replayState) {
+      // Live engine end is a hard TX lifecycle boundary. Canonical M04 input/
+      // register/frame history is retained for diagnosis, but modeled TX and
+      // any host-audio activity must not remain active or invent an end tick.
+      resetTransmitHistory();
+    }
     // Replacing a live boot necessarily terminates the previous engine. Node
     // adapters mark that adapter-initiated close as forced; it is not the
     // deterministic replay process exiting at stopTickMs and must not satisfy
@@ -523,7 +728,13 @@ export function createSimulatorSession(adapter) {
   adapter.onInput(event => {
     const normalized = normalizeInputEvent(event);
     reconcileInputEcho(normalized);
+    observeTransmitInput(normalized);
     recordTimelineEvent(normalized);
+  });
+  adapter.onBoard?.(event => {
+    if (!validationCase || !replayState || validationOverflow) return;
+    if (validationBoard.length >= FM_TX_BOARD_LIMIT) validationOverflow = true;
+    else validationBoard.push(event);
   });
   adapter.onRegister(event => {
     recordTimelineEvent(normalizeRegisterEvent(event));
@@ -539,7 +750,7 @@ export function createSimulatorSession(adapter) {
   });
   adapter.onExit(handleExit);
 
-  function boot(imageBytes, options = {}) {
+  function startBoot(imageBytes, options = {}) {
     ensureAlive();
     const stored = copyBytes(imageBytes);
     if (stored.byteLength === 0) throw new Error('Cannot boot an empty UV008 firmware image');
@@ -548,9 +759,19 @@ export function createSimulatorSession(adapter) {
     return adapter.boot(imageBytes, { ...options });
   }
 
+  function boot(imageBytes, options = {}) {
+    validationCase = null;
+    setTransmitSessionConfig(liveTransmitConfig, TRANSMIT_CONFIG_LIVE, null);
+    return startBoot(imageBytes, options);
+  }
+
   function reset() {
     ensureAlive();
+    const wasValidation = validationCase !== null;
+    validationCase = null;
+    setTransmitSessionConfig(liveTransmitConfig, TRANSMIT_CONFIG_LIVE, null);
     clearBootState();
+    if (wasValidation && lastImageBytes) return startBoot(new Uint8Array(lastImageBytes));
     return adapter.reset();
   }
 
@@ -636,6 +857,55 @@ export function createSimulatorSession(adapter) {
       value: record.value,
       tickMs: record.tickMs,
       state: { ...controlState },
+    };
+  }
+
+  function setTransmitConfig(raw) {
+    ensureAlive();
+    if (replayState) throw new Error('Cannot edit modeled transmit settings while a scenario replay is active');
+    if (transmitPttObservedActive) throw new Error('Cannot edit modeled transmit settings while PTT is active');
+    const validated = copyTxConfig(validateTxConfig(raw));
+    liveTransmitConfig = validated;
+    if (transmitConfigSource === TRANSMIT_CONFIG_LIVE) {
+      transmitConfig = copyTransmitConfig(validated);
+    }
+    return copyTransmitConfig(validated);
+  }
+
+  function getValidation({ throughTickMs } = {}) {
+    if (!validationCase) return null;
+    const stop = boardValidationStop(validationCase);
+    const requested = throughTickMs ?? (validationFinished ? stop : latestVirtualTick ?? 0);
+    validateTick(requested, 'throughTickMs');
+    const tickMs = Math.min(requested, stop);
+    const observations = validationBoard.filter(event => event.tickMs <= tickMs);
+    return { ...assessBoardValidation(validationCase, observations, timelineEvents, {
+      throughTickMs: tickMs, finished: validationFinished && tickMs === stop,
+      overflow: validationOverflow,
+    }), observations: observations.map(event => ({ ...event })) };
+  }
+
+  function getTransmit({ throughTickMs = undefined, maxRows = TX_MAX_ROWS } = {}) {
+    if (!transmitConfig) return null;
+    const requestedTick = throughTickMs ?? latestVirtualTick ?? 0;
+    validateTick(requestedTick, 'throughTickMs');
+    if (!Number.isSafeInteger(maxRows) || maxRows < 1) {
+      throw new RangeError('maxRows must be a positive integer');
+    }
+    const boundedMaxRows = Math.min(maxRows, TX_MAX_ROWS);
+    const targetTick = transmitReplayStopTickMs === null
+      ? requestedTick
+      : Math.min(requestedTick, transmitReplayStopTickMs);
+    const { transitions: effectiveTransitions, bursts } = effectiveTransmitHistory(targetTick);
+    const transitions = effectiveTransitions.filter(transition => transition.tickMs <= targetTick);
+    let active = false;
+    for (const transition of transitions) active = transition.active;
+    return {
+      config: copyTransmitConfig(transmitConfig),
+      active,
+      transitions,
+      rows: transmitRowsThrough(bursts, targetTick, boundedMaxRows),
+      audio: transmitAudioThrough(bursts, targetTick, boundedMaxRows),
     };
   }
 
@@ -752,8 +1022,11 @@ export function createSimulatorSession(adapter) {
     });
     const maxInputTick = inputs.reduce((maximum, event) => Math.max(maximum, event.tickMs), 0);
     const newestObservedTick = Math.max(latestVirtualTick ?? 0, maxInputTick);
+    const exportableTxConfig = liveTransmitConfig?.audioFixtureId
+      ? copyTransmitConfig(liveTransmitConfig)
+      : null;
     const scenario = {
-      schemaVersion: SCENARIO_SCHEMA_VERSION,
+      schemaVersion: exportableTxConfig ? SCENARIO_SCHEMA_VERSION_V2 : SCENARIO_SCHEMA_VERSION,
       name,
       initialState: { mode: 'reset' },
       seed: 0,
@@ -761,6 +1034,7 @@ export function createSimulatorSession(adapter) {
       firmwareRef: {},
       inputs,
     };
+    if (exportableTxConfig) scenario.tx = exportableTxConfig;
     return normalizeScenario(scenario);
   }
 
@@ -772,6 +1046,7 @@ export function createSimulatorSession(adapter) {
     speed = 'normal',
     icountShift = 0,
     timeoutMs = DEFAULT_REPLAY_TIMEOUT_MS,
+    imageBytes = undefined,
   } = {}) {
     ensureAlive();
     if (replayState) throw new Error('A UV008 scenario replay is already active');
@@ -784,10 +1059,12 @@ export function createSimulatorSession(adapter) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
       throw new RangeError('timeoutMs must be a positive integer');
     }
-    if (!lastImageBytes) {
+    const replayImage = imageBytes === undefined ? lastImageBytes : copyBytes(imageBytes);
+    if (!replayImage) {
       throw new Error('replayScenario requires a prior boot(imageBytes): no firmware image has been recorded');
     }
     const normalized = normalizeScenario(scenario);
+    validationCase = normalized.schemaVersion === FM_TX_SCENARIO_VERSION ? normalized.validation.caseId : null;
     const scheduleLines = scenarioToScheduleLines(normalized);
     const scheduleText = scheduleLines.length ? `${scheduleLines.join('\n')}\n` : '';
     const paced = speed === 'normal';
@@ -812,14 +1089,21 @@ export function createSimulatorSession(adapter) {
     });
 
     try {
+      const scenarioTransmitConfig = normalized.tx ? copyTransmitConfig(normalized.tx) : null;
+      setTransmitSessionConfig(
+        scenarioTransmitConfig,
+        scenarioTransmitConfig ? TRANSMIT_CONFIG_SCENARIO : null,
+        normalized.stopTickMs,
+      );
       // Pass an independent copy: adapter boot implementations are allowed to
       // transfer or otherwise consume the byte object they receive, while this
       // session must retain immutable image bytes for subsequent replays.
-      const bootResult = boot(new Uint8Array(lastImageBytes), {
+      const bootResult = startBoot(new Uint8Array(replayImage), {
         schedule: scheduleText,
         stopTickMs: normalized.stopTickMs,
         icountShift,
         paced,
+        ...(validationCase ? { fmTxCase: validationCase } : {}),
       });
       if (bootResult && typeof bootResult.then === 'function') {
         bootResult.catch(error => failReplay(error));
@@ -836,6 +1120,9 @@ export function createSimulatorSession(adapter) {
     destroy,
     setControl,
     replayScenario,
+    setTransmitConfig,
+    getTransmit,
+    getValidation,
     getRegisters,
     getDecodedRegisters,
     getTimeline,

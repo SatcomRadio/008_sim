@@ -13,12 +13,14 @@ import signal
 import subprocess
 import tempfile
 import threading
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 STATIC_ASSETS = {
     '/docs/', '/docs/index.html', '/docs/m01.html', '/docs/m02.html',
-    '/docs/m02.mjs', '/docs/app.mjs', '/docs/coi-serviceworker.js', '/docs/NOTICE.md',
+    '/docs/m02.mjs', '/docs/app.mjs', '/docs/mic-input.mjs', '/docs/mic-worklet.js',
+    '/docs/coi-serviceworker.js', '/docs/NOTICE.md',
 }
 RUNTIME_EXTENSIONS = {'.mjs', '.js', '.wasm', '.json'}
 
@@ -29,6 +31,57 @@ root = Path(__file__).resolve().parent.parent
 MAX_FIRMWARE_BYTES = 8 * 1024 * 1024
 MAX_BOOT_JSON_BYTES = 16 * 1024 * 1024
 FRAME_BYTES = 160 * 128 * 2
+FM_MIC_TONE_SHA256 = '75f4ee11fc355056f3b39e1697e5422f435af524404c65b2f625c881a9c7f04f'
+FM_MIC_WRONG_TONE_SHA256 = '8ee7db0f6149bc0a0bbe4c373b30a84d79ec02a2d6c499867365695abab3abc0'
+M17_MIC_TONE_SHA256 = '9cba21abc395fb768d5cc75c8d56daf136958eb5607c4a8ce5679b4d0ce8ef35'
+FM_FLASH_VALID_SHA256 = '6a9c3b1c46032dc0085d3b06e74a28c266720866f5bc2ae1e009e7f4621ba6fa'
+FM_FLASH_CORRUPT_SHA256 = '712b7800913a4134a738c7e84411bbfda0e8a8afc9d70a519d4cb69dbaf4a947'
+FM_FIXTURE_HASHES = {
+    'tone': (FM_MIC_TONE_SHA256, FM_FLASH_VALID_SHA256, None, None),
+    'idle': (FM_MIC_TONE_SHA256, FM_FLASH_VALID_SHA256, None, None),
+    'erased': (FM_MIC_TONE_SHA256, None, None, None),
+    'corrupt': (FM_MIC_TONE_SHA256, FM_FLASH_CORRUPT_SHA256, None, None),
+    'wrong-tone': (FM_MIC_WRONG_TONE_SHA256, FM_FLASH_VALID_SHA256, None, None),
+    'fm-rx-tone': (None, FM_FLASH_VALID_SHA256, 'fa8009702a8a8c9e6b37060a408de35c2eff998c366926bdd2d5573f61203e63', None),
+    'fm-rx-detuned': (None, FM_FLASH_VALID_SHA256, '8316c7767a1f5273ab9c91fb3ec45dc999c7b1c88b7c359d62524bf96f68fb47', None),
+    'fm-rx-altered': (None, FM_FLASH_VALID_SHA256, 'd86371c3eede7f8a988f818de990d16058b1b8ccbaad99c4985f66f8c230c6a7', None),
+    'am-rx-tone': (None, FM_FLASH_VALID_SHA256, '3cc6c072e84c4ac17824a4df9daa9522c60f14e5b9a5b909f76e06a702888cfc', None),
+    'am-rx-detuned': (None, FM_FLASH_VALID_SHA256, '16f6be62dd2683622d23d5ac466e67617b7f08f5993e29385d3e914937fb54c4', None),
+    'am-rx-altered': (None, FM_FLASH_VALID_SHA256, '39d2ec4027be3d07eb6f8bfb74ba46d1d2236f4b75a3a50f4c244671d327f478', None),
+    'm17-rx-tone': (None, FM_FLASH_VALID_SHA256, None, '775f9bbf566af20cd2be3125f4d672078b0db052f00b83e7907ab2fa0a991514'),
+    'm17-rx-corrupt-sync': (None, FM_FLASH_VALID_SHA256, None, 'f8f41695b9550fa56144b7bc2832667cf33b69f28130f115973c0a28d3d78b63'),
+    'm17-tx-tone': (M17_MIC_TONE_SHA256, FM_FLASH_VALID_SHA256, None, None),
+    'm17-tx-idle': (M17_MIC_TONE_SHA256, FM_FLASH_VALID_SHA256, None, None),
+}
+
+
+def fm_fixture_bytes(payload):
+    if not any(key in payload for key in ('fmTxCase', 'fmMicB64', 'fmFlashB64', 'fmAnalogB64', 'fmM17RxB64')):
+        return None
+    case = payload.get('fmTxCase')
+    if not isinstance(case, str) or case not in FM_FIXTURE_HASHES:
+        raise ValueError('invalid synthetic board fixture')
+    result = []
+    for key, expected_hash, size in zip(
+            ('fmMicB64', 'fmFlashB64', 'fmAnalogB64', 'fmM17RxB64'), FM_FIXTURE_HASHES[case],
+            (70416 if case in ('m17-tx-tone', 'm17-tx-idle') else 4816,
+             2496, 16026 if case.startswith('fm-rx-') else 16024, 22032)):
+        text = payload.get(key)
+        if expected_hash is None:
+            if text is not None:
+                raise ValueError('invalid synthetic board fixture')
+            result.append(None)
+            continue
+        if not isinstance(text, str) or len(text) != 4 * ((size + 2) // 3):
+            raise ValueError('invalid synthetic board fixture')
+        try:
+            data = base64.b64decode(text, validate=True)
+        except binascii.Error:
+            raise ValueError('invalid synthetic board fixture') from None
+        if len(data) != size or sha256(data).hexdigest() != expected_hash:
+            raise ValueError('invalid synthetic board fixture')
+        result.append(data)
+    return (*result, case in ('m17-tx-tone', 'm17-tx-idle'))
 
 
 class NativeUv008Manager:
@@ -66,7 +119,13 @@ class NativeUv008Manager:
         try:
             for raw in child.stdout:
                 line = raw.decode('utf-8', 'replace').strip()
+                if line.startswith('UV008_BOARD '):
+                    if len(line) <= 512:
+                        self._broadcast('board', {'line': line})
+                    continue
                 parts = line.split()
+                if not parts:
+                    continue
                 try:
                     if len(parts) == 7 and parts[0] == 'UV008_INPUT':
                         self._broadcast('input', {
@@ -142,7 +201,7 @@ class NativeUv008Manager:
             if line and 'terminating on signal 15' not in line:
                 self._broadcast('error', {'message': line})
 
-    def boot(self, firmware, schedule=None, stop_tick_ms=None, icount_shift=None, paced=False):
+    def boot(self, firmware, schedule=None, stop_tick_ms=None, icount_shift=None, paced=False, fm_fixture=None):
         if not firmware:
             raise ValueError('firmware image is empty')
         if len(firmware) > MAX_FIRMWARE_BYTES:
@@ -165,6 +224,12 @@ class NativeUv008Manager:
                 image_path.write_bytes(firmware)
                 input_path.write_text('0 0 0 0\n')
                 env = os.environ.copy()
+                for key in (
+                        'UV008_TRX_PROFILE', 'UV008_FLASH_SEED_PATH', 'UV008_MIC_FIXTURE_PATH',
+                        'UV008_ANALOG_FIXTURE_PATH', 'UV008_M17_RX_PATH', 'UV008_M17_TX', 'UV008_TRX_TRACE',
+                        'UV008_FLASH_TRACE',
+                        'UV008_MMIO_TRACE'):
+                    env.pop(key, None)
                 env['UV008_INPUT_PATH'] = str(input_path)
                 env['UV008_FB_BIN_PATH'] = str(fb_path)
                 if schedule is not None:
@@ -173,6 +238,20 @@ class NativeUv008Manager:
                     env['UV008_SCHEDULE_PATH'] = str(schedule_path)
                 if stop_tick_ms is not None:
                     env['UV008_STOP_TICK'] = str(stop_tick_ms)
+                if fm_fixture is not None:
+                    mic_bytes, flash_bytes, analog_bytes, m17_rx_bytes, m17_tx = fm_fixture
+                    env['UV008_TRX_PROFILE'] = 'uv008-v9.6-control-v1'
+                    if m17_tx:
+                        env['UV008_M17_TX'] = '1'
+                    for fixture_bytes, fixture_name, env_name in (
+                            (mic_bytes, 'mic-fixture', 'UV008_MIC_FIXTURE_PATH'),
+                            (flash_bytes, 'flash-seed', 'UV008_FLASH_SEED_PATH'),
+                            (analog_bytes, 'analog-fixture', 'UV008_ANALOG_FIXTURE_PATH'),
+                            (m17_rx_bytes, 'm17-rx', 'UV008_M17_RX_PATH')):
+                        if fixture_bytes is not None:
+                            fixture_path = tmpdir / fixture_name
+                            fixture_path.write_bytes(fixture_bytes)
+                            env[env_name] = str(fixture_path)
                 command = [
                     str(self.binary), '-M', 'uv008-m02', '-nodefaults', '-display', 'none',
                     '-monitor', 'none', '-serial', 'none',
@@ -338,6 +417,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         paced = payload.get('paced', False)
                         if not isinstance(paced, bool):
                             raise ValueError('paced must be a boolean')
+                        fm_fixture = fm_fixture_bytes(payload)
                     except (TypeError, ValueError, json.JSONDecodeError, binascii.Error) as exc:
                         self.send_json({'ok': False, 'error': f'invalid boot JSON: {exc}'}, 400)
                         return
@@ -347,6 +427,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         stop_tick_ms=stop_tick_ms,
                         icount_shift=icount_shift,
                         paced=paced,
+                        fm_fixture=fm_fixture,
                     )
                 else:
                     manager.boot(body)

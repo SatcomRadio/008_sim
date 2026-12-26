@@ -617,10 +617,16 @@ test('static packaging has zero docs firmware blobs and syncs runtime files', { 
       0,
       `package-docs run ${run} failed\nstdout:\n${packaged.stdout}\nstderr:\n${packaged.stderr}`,
     );
+    for (const name of ['bridge.mjs', 'worker.mjs']) {
+      const source = readFileSync(join(simulatorRoot, 'engine/m02', name), 'utf8');
+      const expected = source
+        .replace('../../src/fm-tx-validation.mjs', '../m04/fm-tx-validation.mjs')
+        .replace('../../build/m02/wasm/qemu-system-cskyv2.js', './wasm/qemu-system-cskyv2.js');
+      assert.equal(readFileSync(join(docsRoot, 'runtime/m02', name), 'utf8'), expected);
+    }
     assert.deepEqual(
-      readFileSync(join(simulatorRoot, 'docs/runtime/m02/bridge.mjs')),
-      readFileSync(join(simulatorRoot, 'engine/m02/bridge.mjs')),
-      'packaged docs/runtime/m02/bridge.mjs is not byte-identical to engine/m02/bridge.mjs',
+      readFileSync(join(docsRoot, 'runtime/m04/fm-tx-validation.mjs')),
+      readFileSync(join(simulatorRoot, 'src/fm-tx-validation.mjs')),
     );
   }
 });

@@ -1,0 +1,1461 @@
+diff --git a/hw/csky/m02-uv008.c b/hw/csky/m02-uv008.c
+index b6d8cf4..3210d3b 100644
+--- a/hw/csky/m02-uv008.c
++++ b/hw/csky/m02-uv008.c
+@@ -3,6 +3,9 @@
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+ #include "qemu/timer.h"
++#ifdef __EMSCRIPTEN__
++#include "qemu/atomic.h"
++#endif
+ #include "hw/core/boards.h"
+ #include "hw/core/cpu.h"
+ #include "hw/core/loader.h"
+@@ -85,6 +88,66 @@ typedef struct M02Uv008 {
+     uint32_t flash_pos;
+     uint32_t flash_addr;
+     bool flash_wel;
++    uint32_t flash_xfer_count;
++    uint32_t flash_start_addr;
++    const char *flash_seed_path;
++    bool flash_seed_required;
++    unsigned flash_trace;
++    uint64_t flash_diag_seq;
++    bool trx_present;
++    bool trx_trace;
++    bool mmio_trace;
++    uint64_t mmio_diag_seq;
++    uint32_t modem_reg[0x5a0 / 4];
++    uint32_t dac_reg[0x14 / 4];
++    uint8_t hrc_ram[0x1000];
++    MemoryRegion hrc;
++    MemoryRegion dac;
++    uint16_t trx_regs[256];
++    uint8_t trx_reg_ptr;
++    bool trx_locked;
++    unsigned i2c_phase;
++    uint8_t i2c_shift;
++    unsigned i2c_bitcount;
++    bool i2c_addr_read;
++    bool i2c_addr_match;
++    bool i2c_ack_clocked;
++    uint8_t i2c_write_buf[64];
++    unsigned i2c_write_len;
++    uint8_t i2c_read_bytes[2];
++    unsigned i2c_read_byte;
++    bool i2c_read_ack_pending;
++    bool i2c_scl;
++    bool i2c_sda;
++    uint64_t trx_diag_seq;
++    uint64_t board_seq;
++    const char *mic_fixture_path;
++    uint8_t *mic_fixture;
++    uint32_t mic_start_ms;
++    uint32_t mic_blocks;
++    const char *analog_fixture_path;
++    uint8_t *analog_fixture;
++    uint32_t analog_start_ms;
++    uint32_t analog_blocks;
++    uint32_t analog_frequency;
++    bool analog_am;
++    const char *m17_rx_path;
++    uint8_t *m17_rx_fixture;
++    uint32_t m17_rx_start;
++    uint32_t m17_rx_blocks;
++    unsigned m17_rx_bank;
++    uint8_t prompt_fifo[64];
++    unsigned prompt_head;
++    unsigned prompt_count;
++    bool m17_tx_fixture;
++    unsigned m17_tx_bank;
++#ifdef __EMSCRIPTEN__
++    bool live_mic_enabled;
++    uint32_t live_mic_cached[40];
++    unsigned live_mic_tick_index;
++    uint32_t live_mic_cached_gen;
++    uint32_t live_mic_blocks;
++#endif
+     MemoryRegion pic;
+     uint32_t pic_reg[0x6c / 4];
+     MemoryRegion timer;
+@@ -329,11 +392,363 @@ static void uv008_apply_due_schedule(M02Uv008 *s, int64_t tick_ms)
+     }
+ }
+ 
++static uint32_t uv008_guest_pc(M02Uv008 *s);
++
++#define UV008_I2C_IDLE 0U
++#define UV008_I2C_ADDRESS 1U
++#define UV008_I2C_WRITE 2U
++#define UV008_I2C_READ 3U
++#define UV008_I2C_IGNORE 4U
++#define UV008_TRX_ADDRESS_7BIT 0x71U
++#define UV008_TRX_CHIP_ID 0x6818U
++#define UV008_TRX_FLAGS_LOCKED 0x0200U
++
++static void uv008_trx_reset_registers(M02Uv008 *s)
++{
++    memset(s->trx_regs, 0, sizeof(s->trx_regs));
++    /* Register zero is the read-only chip identifier; writes to it are a reset control. */
++    s->trx_regs[0] = UV008_TRX_CHIP_ID;
++    s->trx_reg_ptr = 0;
++    s->trx_locked = false;
++}
++
++static void uv008_i2c_reset_decoder(M02Uv008 *s)
++{
++    s->i2c_phase = UV008_I2C_IDLE;
++    s->i2c_shift = 0;
++    s->i2c_bitcount = 0;
++    s->i2c_addr_read = false;
++    s->i2c_addr_match = false;
++    s->i2c_ack_clocked = false;
++    s->i2c_write_len = 0;
++    memset(s->i2c_write_buf, 0, sizeof(s->i2c_write_buf));
++    memset(s->i2c_read_bytes, 0, sizeof(s->i2c_read_bytes));
++    s->i2c_read_byte = 0;
++    s->i2c_read_ack_pending = false;
++    s->i2c_scl = true;
++    s->i2c_sda = true;
++}
++
++static bool uv008_i2c_host_line(M02Uv008 *s, unsigned bit)
++{
++    uint32_t data = s->gpio_reg[0][0];
++    uint32_t direction = s->gpio_reg[0][4 / 4];
++
++    /* Un-driven bus lines are pulled high.  The firmware bit-bangs GPIO0. */
++    return (direction & (1U << bit)) ? (data & (1U << bit)) != 0 : true;
++}
++
++static bool uv008_trx_sda_low(M02Uv008 *s)
++{
++    uint8_t byte;
++
++    if (!s->trx_present) {
++        return false;
++    }
++    switch (s->i2c_phase) {
++    case UV008_I2C_ADDRESS:
++        return s->i2c_bitcount == 8 && s->i2c_addr_match;
++    case UV008_I2C_WRITE:
++        return s->i2c_bitcount == 8;
++    case UV008_I2C_READ:
++        if (s->i2c_bitcount >= 8) {
++            return false;
++        }
++        byte = s->i2c_read_bytes[s->i2c_read_byte & 1];
++        return (byte & (0x80U >> s->i2c_bitcount)) == 0;
++    default:
++        return false;
++    }
++}
++
++static bool uv008_board_observations_enabled(M02Uv008 *s)
++{
++    return s->trx_present;
++}
++
++static void uv008_board_trx_reg(M02Uv008 *s, const char *kind, unsigned reg,
++                                uint16_t old_value, uint16_t new_value)
++{
++    if (!uv008_board_observations_enabled(s)) {
++        return;
++    }
++    printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64 ",\"seq\":%" PRIu64 ",\"device\":\"trx\",\"kind\":\"%s\",\"reg\":%u,\"oldValue\":%u,\"newValue\":%u}\n",
++           uv008_tick_ms(s), s->board_seq++, kind, reg, old_value, new_value);
++    fflush(stdout);
++}
++
++static void uv008_board_trx_lock(M02Uv008 *s, bool locked)
++{
++    if (!uv008_board_observations_enabled(s)) {
++        return;
++    }
++    printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64 ",\"seq\":%" PRIu64 ",\"device\":\"trx\",\"kind\":\"lock\",\"locked\":%s}\n",
++           uv008_tick_ms(s), s->board_seq++, locked ? "true" : "false");
++    fflush(stdout);
++}
++
++static void uv008_board_mmio_write(M02Uv008 *s, hwaddr addr, uint32_t value)
++{
++    if (!uv008_board_observations_enabled(s) ||
++        (addr != 0x80 && addr != 0x100 && addr != 0x500 &&
++         addr != 0x504 && addr != 0x50c && addr != 0x510 && addr != 0x560 &&
++         !(s->m17_tx_fixture && (addr == 0x400 || addr == 0x408)))) {
++        return;
++    }
++    printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64 ",\"seq\":%" PRIu64 ",\"device\":\"baseband\",\"kind\":\"reg-write\",\"address\":%u,\"value\":%u}\n",
++           uv008_tick_ms(s), s->board_seq++,
++           0x11000000U + (uint32_t)addr, value);
++    fflush(stdout);
++}
++
++static void uv008_trx_diag(M02Uv008 *s, const char *op, unsigned reg,
++                           unsigned value)
++{
++    if (!s->trx_trace) {
++        return;
++    }
++    fprintf(stderr,
++            "UV008_TRX_DIAG %" PRId64 " %" PRIu64 " %s pc=0x%08x reg=0x%02x value=0x%04x\n",
++            uv008_tick_ms(s), s->trx_diag_seq++, op, uv008_guest_pc(s),
++            reg, value);
++}
++
++static bool uv008_analog_carrier(const M02Uv008 *s, int64_t tick)
++{
++    return s->analog_fixture &&
++           tick >= s->analog_start_ms &&
++           tick - s->analog_start_ms < s->analog_blocks &&
++           s->trx_regs[3] == 0xbff1 &&
++           (((uint32_t)s->trx_regs[0x39] << 16) | s->trx_regs[0x38]) == s->analog_frequency &&
++           s->trx_regs[0x4a] == (s->analog_am ? 0x5450 : 0x5446);
++}
++
++static uint16_t uv008_trx_read_register(M02Uv008 *s, unsigned reg)
++{
++    uint16_t value = s->trx_regs[reg & 0xffU];
++
++    if (s->analog_fixture && s->trx_regs[3] == 0xbff1 && (reg == 0x65 || reg == 0x67)) {
++        bool carrier = uv008_analog_carrier(s, uv008_tick_ms(s));
++        value = reg == 0x65 ? (carrier ? 0 : 0x00ff) : (carrier ? 0x00f0 : 0);
++    }
++    if ((reg & 0xffU) == 0x0c) {
++        value = (value & ~UV008_TRX_FLAGS_LOCKED) |
++                (s->trx_locked ? UV008_TRX_FLAGS_LOCKED : 0);
++    }
++    return value;
++}
++
++static void uv008_trx_write_register(M02Uv008 *s, unsigned reg, uint16_t value)
++{
++    uint16_t old_value;
++    bool was_locked;
++
++    reg &= 0xffU;
++    if (reg == 0) {
++        if (value & 0x8000U) {
++            was_locked = s->trx_locked;
++            uv008_trx_reset_registers(s);
++            if (was_locked) {
++                uv008_board_trx_lock(s, false);
++            }
++        }
++        return;
++    }
++
++    old_value = s->trx_regs[reg];
++    was_locked = s->trx_locked;
++    if (reg == 56 || reg == 57) {
++        s->trx_locked = false;
++    }
++    s->trx_regs[reg] = value;
++    if (reg == 3) {
++        if ((value & 0xc000U) != 0) {
++            s->trx_locked = true;
++        } else {
++            s->trx_locked = false;
++        }
++    }
++    uv008_board_trx_reg(s, "reg-write", reg, old_value, value);
++    if (s->trx_locked != was_locked) {
++        uv008_board_trx_lock(s, s->trx_locked);
++    }
++}
++
++static void uv008_i2c_prepare_read(M02Uv008 *s)
++{
++    uint16_t value = uv008_trx_read_register(s, s->trx_reg_ptr);
++
++    s->i2c_read_bytes[0] = (uint8_t)(value >> 8);
++    s->i2c_read_bytes[1] = (uint8_t)value;
++    s->i2c_read_byte = 0;
++}
++
++static void uv008_i2c_finish_write(M02Uv008 *s)
++{
++    unsigned reg;
++
++    if (!s->i2c_write_len) {
++        return;
++    }
++    if (s->i2c_write_len == 1) {
++        s->trx_reg_ptr = s->i2c_write_buf[0];
++        uv008_trx_diag(s, "select", s->trx_reg_ptr,
++                       uv008_trx_read_register(s, s->trx_reg_ptr));
++        return;
++    }
++    if (s->i2c_write_len < 3) {
++        uv008_trx_diag(s, "short-write", s->i2c_write_buf[0], s->i2c_write_len);
++        return;
++    }
++
++    reg = s->i2c_write_buf[0];
++    for (unsigned off = 1; off + 1 < s->i2c_write_len; off += 2) {
++        uint16_t value = ((uint16_t)s->i2c_write_buf[off] << 8) |
++                         s->i2c_write_buf[off + 1];
++        uv008_trx_write_register(s, reg, value);
++        uv008_trx_diag(s, "write", reg, value);
++        reg = (reg + 1) & 0xffU;
++    }
++}
++
++static void uv008_i2c_start(M02Uv008 *s)
++{
++    if (s->i2c_phase == UV008_I2C_WRITE) {
++        uv008_i2c_finish_write(s);
++    }
++    s->i2c_phase = UV008_I2C_ADDRESS;
++    s->i2c_shift = 0;
++    s->i2c_bitcount = 0;
++    s->i2c_addr_read = false;
++    s->i2c_addr_match = false;
++    s->i2c_ack_clocked = false;
++    s->i2c_write_len = 0;
++    s->i2c_read_ack_pending = false;
++}
++
++static void uv008_i2c_stop(M02Uv008 *s)
++{
++    if (s->i2c_phase == UV008_I2C_WRITE) {
++        uv008_i2c_finish_write(s);
++    } else if (s->i2c_phase == UV008_I2C_READ) {
++        uint16_t value = uv008_trx_read_register(s, s->trx_reg_ptr);
++        uv008_trx_diag(s, "read", s->trx_reg_ptr, value);
++        uv008_board_trx_reg(s, "reg-read", s->trx_reg_ptr, value, value);
++    }
++    s->i2c_phase = UV008_I2C_IDLE;
++    s->i2c_bitcount = 0;
++    s->i2c_write_len = 0;
++}
++
++static void uv008_i2c_clock_rise(M02Uv008 *s, bool sda)
++{
++    switch (s->i2c_phase) {
++    case UV008_I2C_ADDRESS:
++    case UV008_I2C_WRITE:
++        if (s->i2c_bitcount < 8) {
++            s->i2c_shift = (uint8_t)((s->i2c_shift << 1) | (sda ? 1 : 0));
++            s->i2c_bitcount++;
++            if (s->i2c_bitcount == 8) {
++                if (s->i2c_phase == UV008_I2C_ADDRESS) {
++                    s->i2c_addr_read = (s->i2c_shift & 1) != 0;
++                    s->i2c_addr_match = (s->i2c_shift >> 1) == UV008_TRX_ADDRESS_7BIT;
++                } else if (s->i2c_write_len < sizeof(s->i2c_write_buf)) {
++                    s->i2c_write_buf[s->i2c_write_len++] = s->i2c_shift;
++                }
++            }
++        } else {
++            s->i2c_ack_clocked = true;
++        }
++        break;
++    case UV008_I2C_READ:
++        if (s->i2c_bitcount == 8) {
++            s->i2c_read_ack_pending = !sda;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void uv008_i2c_clock_fall(M02Uv008 *s)
++{
++    switch (s->i2c_phase) {
++    case UV008_I2C_ADDRESS:
++        if (s->i2c_bitcount == 8 && s->i2c_ack_clocked) {
++            if (!s->i2c_addr_match) {
++                s->i2c_phase = UV008_I2C_IGNORE;
++            } else if (s->i2c_addr_read) {
++                uv008_i2c_prepare_read(s);
++                s->i2c_phase = UV008_I2C_READ;
++            } else {
++                s->i2c_phase = UV008_I2C_WRITE;
++            }
++            s->i2c_bitcount = 0;
++            s->i2c_ack_clocked = false;
++        }
++        break;
++    case UV008_I2C_WRITE:
++        if (s->i2c_bitcount == 8 && s->i2c_ack_clocked) {
++            s->i2c_bitcount = 0;
++            s->i2c_ack_clocked = false;
++        }
++        break;
++    case UV008_I2C_READ:
++        if (s->i2c_bitcount < 8) {
++            s->i2c_bitcount++;
++        } else {
++            if (s->i2c_read_ack_pending) {
++                s->i2c_read_byte = (s->i2c_read_byte + 1) & 1;
++            }
++            s->i2c_read_ack_pending = false;
++            s->i2c_bitcount = 0;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void uv008_i2c_edge(M02Uv008 *s, bool old_scl, bool old_sda,
++                           bool new_scl, bool new_sda)
++{
++    if (new_scl && old_sda && !new_sda) {
++        uv008_i2c_start(s);
++    } else if (new_scl && !old_sda && new_sda) {
++        uv008_i2c_stop(s);
++    }
++
++    if (!old_scl && new_scl) {
++        uv008_i2c_clock_rise(s, new_sda);
++    } else if (old_scl && !new_scl) {
++        uv008_i2c_clock_fall(s);
++    }
++    s->i2c_scl = new_scl;
++    s->i2c_sda = new_sda;
++}
++
++static void uv008_i2c_host_update(M02Uv008 *s)
++{
++    bool new_scl = uv008_i2c_host_line(s, 7);
++    bool new_sda = uv008_i2c_host_line(s, 8);
++
++    uv008_i2c_edge(s, s->i2c_scl, s->i2c_sda, new_scl, new_sda);
++}
++
+ static uint32_t uv008_gpio_ext_value(M02Uv008 *s, unsigned bank)
+ {
+     uint32_t ext = 0xffffffffU;
+ 
+     if (bank == 0) {
++        if (s->trx_present) {
++            if ((s->gpio_reg[0][4 / 4] & (1U << 8)) != 0) {
++                if ((s->gpio_reg[0][0] & (1U << 8)) == 0) {
++                    ext &= ~(1U << 8);
++                }
++            } else if (uv008_trx_sda_low(s)) {
++                ext &= ~(1U << 8);
++            }
++        }
+         switch (s->rotary_qpos & 3) {
+         case 1:
+             ext &= ~(1U << 13);
+@@ -536,11 +951,34 @@ static bool uv008_clock_offset(hwaddr addr)
+     }
+ }
+ 
++static void uv008_mmio_diag(M02Uv008 *s, const char *op, hwaddr addr,
++                            uint32_t value)
++{
++    if (!s->mmio_trace) {
++        return;
++    }
++    fprintf(stderr,
++            "UV008_MMIO_DIAG %" PRId64 " %" PRIu64 " %s pc=0x%08x addr=0x%08x value=0x%08x\n",
++            uv008_tick_ms(s), s->mmio_diag_seq++, op, uv008_guest_pc(s),
++            0x11000000U + (uint32_t)addr, value);
++}
++
+ static MemTxResult uv008_clock_read(void *opaque, hwaddr addr, uint64_t *data,
+                                    unsigned size, MemTxAttrs attrs)
+ {
+     M02Uv008 *s = opaque;
+ 
++    if (addr >= 0x60) {
++        if (size != 4) {
++            return MEMTX_ERROR;
++        }
++        *data = s->modem_reg[(addr - 0x60) / 4];
++        if (s->m17_rx_fixture && addr == 0x80 && s->prompt_count > 32) {
++            *data |= 0x80000000U;
++        }
++        uv008_mmio_diag(s, "read", addr, *data);
++        return MEMTX_OK;
++    }
+     if (size != 4 || !uv008_clock_offset(addr)) {
+         fprintf(stderr, "UV008 unexpected clock read off=%#" PRIx64 " size=%u\n", (uint64_t)addr, size);
+         return MEMTX_ERROR;
+@@ -556,12 +994,40 @@ static MemTxResult uv008_clock_read(void *opaque, hwaddr addr, uint64_t *data,
+     return MEMTX_OK;
+ }
+ 
++static void uv008_pic_update(M02Uv008 *s);
++
+ static MemTxResult uv008_clock_write(void *opaque, hwaddr addr, uint64_t data,
+                                     unsigned size, MemTxAttrs attrs)
+ {
+     M02Uv008 *s = opaque;
+     uint32_t value = data;
+ 
++    if (addr >= 0x60) {
++        if (size != 4) {
++            return MEMTX_ERROR;
++        }
++        if (s->m17_rx_fixture && addr == 0x80) {
++            value &= ~0x80000000U;
++        }
++        if (s->m17_tx_fixture && addr == 0x3b0 &&
++            (s->modem_reg[(0x100 - 0x60) / 4] == 2 ||
++             (s->pic_pending_lo & ((1U << 28) | (1U << 30))))) {
++            if (value & 1) {
++                s->pic_pending_lo &= ~(1U << 30);
++            }
++            if (value & 0x10) {
++                s->pic_pending_lo &= ~(1U << 28);
++            }
++            s->modem_reg[(addr - 0x60) / 4] = 0;
++            uv008_mmio_diag(s, "write", addr, value);
++            uv008_pic_update(s);
++            return MEMTX_OK;
++        }
++        s->modem_reg[(addr - 0x60) / 4] = value;
++        uv008_board_mmio_write(s, addr, value);
++        uv008_mmio_diag(s, "write", addr, value);
++        return MEMTX_OK;
++    }
+     if (size != 4 || !uv008_clock_offset(addr)) {
+         fprintf(stderr, "UV008 unexpected clock write off=%#" PRIx64 " size=%u value=%#" PRIx64 "\n", (uint64_t)addr, size, data);
+         return MEMTX_ERROR;
+@@ -591,6 +1057,105 @@ static const MemoryRegionOps uv008_clock_ops = {
+     .impl = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++static MemTxResult uv008_hrc_read(void *opaque, hwaddr addr, uint64_t *data,
++                                 unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++    uint32_t value = 0;
++
++    for (unsigned i = 0; i < size; i++) {
++        value |= (uint32_t)s->hrc_ram[addr + i] << (8 * i);
++    }
++    *data = value;
++    if (addr >= 0x9c0 && s->mmio_trace) {
++        fprintf(stderr,
++                "UV008_HRC_DIAG %" PRId64 " %" PRIu64 " read pc=0x%08x addr=0x%08x value=0x%08x size=%u\n",
++                uv008_tick_ms(s), s->mmio_diag_seq++, uv008_guest_pc(s),
++                0x16000000U + (uint32_t)addr, value, size);
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_hrc_write(void *opaque, hwaddr addr, uint64_t data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    for (unsigned i = 0; i < size; i++) {
++        s->hrc_ram[addr + i] = (uint8_t)(data >> (8 * i));
++    }
++    if (s->m17_rx_fixture && addr >= 0x980 && addr + size <= 0x9a0 &&
++        addr + size == 0x9a0 && (s->modem_reg[(0x80 - 0x60) / 4] & 0x80)) {
++        if (s->prompt_count + 32 > sizeof(s->prompt_fifo)) {
++            error_report("UV008 M17 prompt FIFO overflow");
++            exit(EXIT_FAILURE);
++        }
++        for (unsigned i = 0; i < 32; i++) {
++            s->prompt_fifo[(s->prompt_head + s->prompt_count + i) % 64] = s->hrc_ram[0x980 + i];
++        }
++        s->prompt_count += 32;
++    }
++    if (addr >= 0x9c0 && s->mmio_trace) {
++        fprintf(stderr,
++                "UV008_HRC_DIAG %" PRId64 " %" PRIu64 " write pc=0x%08x addr=0x%08x value=0x%08x size=%u\n",
++                uv008_tick_ms(s), s->mmio_diag_seq++, uv008_guest_pc(s),
++                0x16000000U + (uint32_t)addr, (uint32_t)data, size);
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps uv008_hrc_ops = {
++    .read_with_attrs = uv008_hrc_read,
++    .write_with_attrs = uv008_hrc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static MemTxResult uv008_dac_read(void *opaque, hwaddr addr, uint64_t *data,
++                                 unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4 || addr >= 0x14 || (addr & 3)) {
++        return MEMTX_ERROR;
++    }
++    *data = s->dac_reg[addr / 4];
++    if (s->mmio_trace) {
++        fprintf(stderr,
++                "UV008_DAC_DIAG %" PRId64 " %" PRIu64 " read pc=0x%08x addr=0x%08x value=0x%08x\n",
++                uv008_tick_ms(s), s->mmio_diag_seq++, uv008_guest_pc(s),
++                0x140f0000U + (uint32_t)addr, (uint32_t)*data);
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult uv008_dac_write(void *opaque, hwaddr addr, uint64_t data,
++                                  unsigned size, MemTxAttrs attrs)
++{
++    M02Uv008 *s = opaque;
++
++    if (size != 4 || addr >= 0x14 || (addr & 3)) {
++        return MEMTX_ERROR;
++    }
++    s->dac_reg[addr / 4] = data;
++    if (s->mmio_trace) {
++        fprintf(stderr,
++                "UV008_DAC_DIAG %" PRId64 " %" PRIu64 " write pc=0x%08x addr=0x%08x value=0x%08x\n",
++                uv008_tick_ms(s), s->mmio_diag_seq++, uv008_guest_pc(s),
++                0x140f0000U + (uint32_t)addr, (uint32_t)data);
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps uv008_dac_ops = {
++    .read_with_attrs = uv008_dac_read,
++    .write_with_attrs = uv008_dac_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
+ static const hwaddr uv008_gpio_base[] = { 0x14020000, 0x14100000, 0x14110000 };
+ 
+ #define UV008_LCD_W 160U
+@@ -689,6 +1254,9 @@ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+     }
+     uint32_t prev = reg[addr / 4];
+     reg[addr / 4] = data;
++    if (s->trx_present && gb->bank == 0 && (addr == 0 || addr == 4)) {
++        uv008_i2c_host_update(s);
++    }
+     if (gb->bank == 1 && addr == 0) {
+         uv008_note_reg(s, "GPIO1_DR", 0x14100000,
+                        &s->observed_gpio1_dr, reg[addr / 4]);
+@@ -901,81 +1469,518 @@ static const MemoryRegionOps uv008_adc_ops = {
+ 
+ #define UV008_SPI0_BASE 0x140a0000
+ #define UV008_FLASH_SIZE (16U * 1024U * 1024U)
++#define UV008_FLASH_SEED_MAGIC "UV8FSEED"
++#define UV008_FLASH_SEED_MAX_RECORDS 1024U
++
++static uint32_t uv008_le32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++#define UV008_MIC_8K_BLOCK_BYTES 16U
++#define UV008_MIC_MAX_MS 10000U
++#define UV008_LIVE_MIC_SAMPLE_WORDS 40U
++#define UV008_LIVE_MIC_CACHE_BLOCKS 10U
++
++#ifdef __EMSCRIPTEN__
++/*
++ * Host publishes generation and payload before the sequence; the board copies
++ * the payload before acknowledging that sequence. Word 3 is board-owned route
++ * state, and word 44 is only a volatile consumed-block count.
++ */
++static uint32_t uv008_live_mic[48];
++static volatile uint8_t uv008_live_mic_output[UV008_MIC_8K_BLOCK_BYTES];
++#endif
++
++static void uv008_load_mic_fixture(M02Uv008 *s)
++{
++    gchar *data = NULL;
++    gsize size = 0;
++    uint32_t first;
++    uint32_t blocks;
++
++    if (!s->mic_fixture_path) {
++        return;
++    }
++    if (!g_file_get_contents(s->mic_fixture_path, &data, &size, NULL) ||
++        size < 16 || memcmp(data, "UV8MIC01", 8) != 0) {
++        error_report("invalid UV008 8 kHz microphone fixture header");
++        exit(EXIT_FAILURE);
++    }
++    first = uv008_le32((const uint8_t *)data + 8);
++    blocks = uv008_le32((const uint8_t *)data + 12);
++    if (!blocks || blocks > UV008_MIC_MAX_MS || first > 60000 ||
++        size != 16 + blocks * UV008_MIC_8K_BLOCK_BYTES) {
++        error_report("invalid UV008 8 kHz microphone fixture bounds");
++        exit(EXIT_FAILURE);
++    }
++    s->mic_fixture = (uint8_t *)data;
++    s->mic_start_ms = first;
++    s->mic_blocks = blocks;
++}
++
++static void uv008_load_analog_fixture(M02Uv008 *s)
++{
++    gchar *data = NULL;
++    gsize size = 0;
++    uint32_t first;
++    uint32_t blocks;
++    uint32_t frequency;
++    uint32_t mode;
++
++    if (!s->analog_fixture_path) {
++        return;
++    }
++    if (s->mic_fixture) {
++        error_report("UV008 analog fixture cannot be combined with microphone fixture");
++        exit(EXIT_FAILURE);
++    }
++    if (!g_file_get_contents(s->analog_fixture_path, &data, &size, NULL) ||
++        size < 24 || memcmp(data, "UV8ANA01", 8) != 0) {
++        error_report("invalid UV008 8 kHz analog fixture header");
++        exit(EXIT_FAILURE);
++    }
++    first = uv008_le32((const uint8_t *)data + 8);
++    blocks = uv008_le32((const uint8_t *)data + 12);
++    frequency = uv008_le32((const uint8_t *)data + 16);
++    mode = uv008_le32((const uint8_t *)data + 20);
++    if (!blocks || blocks > 10000 || first > 60000 || !frequency || mode > 1 ||
++        size != 24 + blocks * 16 + (mode == 0 ? 2 : 0)) {
++        error_report("invalid UV008 8 kHz analog fixture bounds");
++        exit(EXIT_FAILURE);
++    }
++    s->analog_fixture = (uint8_t *)data;
++    s->analog_start_ms = first;
++    s->analog_blocks = blocks;
++    s->analog_frequency = frequency;
++    s->analog_am = mode == 1;
++}
++
++static void uv008_load_m17_rx_fixture(M02Uv008 *s)
++{
++    gchar *data = NULL;
++    gsize size = 0;
++    uint32_t first;
++    uint32_t blocks;
++
++    if (!s->m17_rx_path) {
++        return;
++    }
++    if (s->mic_fixture || s->analog_fixture) {
++        error_report("UV008 M17 RX fixture cannot be combined with microphone or analog fixture");
++        exit(EXIT_FAILURE);
++    }
++    if (!g_file_get_contents(s->m17_rx_path, &data, &size, NULL) ||
++        size < 16 || memcmp(data, "UV8M17R1", 8) != 0) {
++        error_report("invalid UV008 M17 RX fixture header");
++        exit(EXIT_FAILURE);
++    }
++    first = uv008_le32((const uint8_t *)data + 8);
++    blocks = uv008_le32((const uint8_t *)data + 12);
++    if (!blocks || blocks > 100 || first > 60000 || first % 32 != 0 ||
++        size != 16 + blocks * 512) {
++        error_report("invalid UV008 M17 RX fixture bounds");
++        exit(EXIT_FAILURE);
++    }
++    s->m17_rx_fixture = (uint8_t *)data;
++    s->m17_rx_start = first;
++    s->m17_rx_blocks = blocks;
++}
++
++static bool uv008_fm_mic_route(const M02Uv008 *s)
++{
++    return (s->modem_reg[(0x80 - 0x60) / 4] & 1) == 0 &&
++           (s->modem_reg[(0x100 - 0x60) / 4] & 0x80) != 0 &&
++           (s->modem_reg[(0x560 - 0x60) / 4] & 1) != 0 &&
++           s->hrc_ram[0x9c9] == 0xc0 && !(s->hrc_ram[0x9cf] & 0x90) &&
++           s->hrc_ram[0x9d7] == 0 && s->trx_regs[3] == 0xc1fe &&
++           s->trx_locked;
++}
++
++static void uv008_fm_mic_transfer(uint8_t *dst, const uint8_t *src)
++{
++    memcpy(dst, src, UV008_MIC_8K_BLOCK_BYTES);
++}
++
++static void uv008_fm_fixture_tick(M02Uv008 *s, int64_t tick_ms)
++{
++    int64_t block = tick_ms - s->mic_start_ms;
++    uint8_t modulation_pcm[UV008_MIC_8K_BLOCK_BYTES];
++    const uint8_t *mic_pcm;
++
++    if (!s->mic_fixture || block < 0 || block >= s->mic_blocks ||
++        !uv008_fm_mic_route(s)) {
++        return;
++    }
++    /* Normalized PCM at the ideal modulation input, before RF shaping. */
++    mic_pcm = s->mic_fixture + 16 + block * UV008_MIC_8K_BLOCK_BYTES;
++    uv008_fm_mic_transfer(modulation_pcm, mic_pcm);
++    printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64
++           ",\"seq\":%" PRIu64 ",\"device\":\"baseband\",\"kind\":\"fixture-output\","
++           "\"port\":\"channel-out\",\"format\":\"s16le-mono\",\"rate\":8000,\"count\":8,"
++           "\"firstSample\":%" PRId64 ",\"crc32\":\"%08" PRIx32 "\"}\n",
++           tick_ms, s->board_seq++, block * 8,
++           uv008_crc32(modulation_pcm, sizeof(modulation_pcm)));
++    fflush(stdout);
++}
++
++#ifdef __EMSCRIPTEN__
++static void uv008_live_mic_tick(M02Uv008 *s)
++{
++    uint8_t packed[UV008_MIC_8K_BLOCK_BYTES];
++    uint8_t modulation_pcm[UV008_MIC_8K_BLOCK_BYTES];
++    uint32_t copied[UV008_LIVE_MIC_SAMPLE_WORDS];
++    uint32_t generation;
++    uint32_t sequence;
++    uint32_t ack;
++    bool route;
++
++    if (!s->live_mic_enabled) {
++        return;
++    }
++
++    route = uv008_fm_mic_route(s);
++    qatomic_set(&uv008_live_mic[3], route ? 1 : 0);
++    generation = qatomic_load_acquire(&uv008_live_mic[0]);
++    if (!generation || (generation & 1) ||
++        generation != s->live_mic_cached_gen ||
++        !(s->button_mask & 0x04U) || !route) {
++        sequence = qatomic_load_acquire(&uv008_live_mic[1]);
++        memset(s->live_mic_cached, 0, sizeof(s->live_mic_cached));
++        s->live_mic_tick_index = UV008_LIVE_MIC_CACHE_BLOCKS;
++        s->live_mic_cached_gen = generation;
++        /* Drop at most one published block while resynchronizing a gate. */
++        qatomic_store_release(&uv008_live_mic[2], sequence);
++        for (unsigned i = 0; i < UV008_MIC_8K_BLOCK_BYTES; i++) {
++            uv008_live_mic_output[i] = 0;
++        }
++        return;
++    }
++
++    if (s->live_mic_tick_index >= UV008_LIVE_MIC_CACHE_BLOCKS) {
++        generation = qatomic_load_acquire(&uv008_live_mic[0]);
++        sequence = qatomic_load_acquire(&uv008_live_mic[1]);
++        ack = qatomic_load_acquire(&uv008_live_mic[2]);
++        if (!generation || (generation & 1) ||
++            generation != s->live_mic_cached_gen || sequence == ack) {
++            return;
++        }
++        for (unsigned i = 0; i < UV008_LIVE_MIC_SAMPLE_WORDS; i++) {
++            copied[i] = qatomic_read(&uv008_live_mic[4 + i]);
++        }
++        if (qatomic_load_acquire(&uv008_live_mic[0]) != generation ||
++            qatomic_load_acquire(&uv008_live_mic[1]) != sequence) {
++            memset(copied, 0, sizeof(copied));
++            for (unsigned i = 0; i < UV008_MIC_8K_BLOCK_BYTES; i++) {
++                uv008_live_mic_output[i] = 0;
++            }
++            return;
++        }
++        memcpy(s->live_mic_cached, copied, sizeof(s->live_mic_cached));
++        memset(copied, 0, sizeof(copied));
++        /* The host may reuse the mailbox only after the copy is acknowledged. */
++        qatomic_store_release(&uv008_live_mic[2], sequence);
++        s->live_mic_tick_index = 0;
++    }
++    if (s->live_mic_tick_index >= UV008_LIVE_MIC_CACHE_BLOCKS) {
++        return;
++    }
++
++    for (unsigned i = 0; i < 4; i++) {
++        uint32_t word = s->live_mic_cached[s->live_mic_tick_index * 4 + i];
++
++        packed[i * 4] = word;
++        packed[i * 4 + 1] = word >> 8;
++        packed[i * 4 + 2] = word >> 16;
++        packed[i * 4 + 3] = word >> 24;
++    }
++    uv008_fm_mic_transfer(modulation_pcm, packed);
++    for (unsigned i = 0; i < UV008_MIC_8K_BLOCK_BYTES; i++) {
++        uv008_live_mic_output[i] = modulation_pcm[i];
++    }
++    s->live_mic_tick_index++;
++    s->live_mic_blocks++;
++    qatomic_set(&uv008_live_mic[44], s->live_mic_blocks);
++    if (s->live_mic_tick_index == UV008_LIVE_MIC_CACHE_BLOCKS) {
++        memset(s->live_mic_cached, 0, sizeof(s->live_mic_cached));
++    }
++}
++#endif
++
++static void uv008_analog_fixture_tick(M02Uv008 *s, int64_t tick)
++{
++    uint8_t output[16];
++
++    if (!uv008_analog_carrier(s, tick) ||
++        s->trx_regs[0x47] != (s->analog_am ? 0x7340 : 0x7140) ||
++        s->modem_reg[(0x80 - 0x60) / 4] != 0x40 ||
++        s->modem_reg[(0x100 - 0x60) / 4] != 0x80 ||
++        !(s->gpio_reg[0][0] & 0x00020000) || (s->gpio_reg[1][0] & 0x08000000)) {
++        return;
++    }
++    unsigned first = (tick - s->analog_start_ms) * 8;
++    const uint8_t *input = s->analog_fixture + 24 + first * 2;
++    for (unsigned i = 0; i < 8; i++) {
++        unsigned x = input[i * 2] | (input[i * 2 + 1] << 8);
++        unsigned next = s->analog_am ? 0 : input[i * 2 + 2] | (input[i * 2 + 3] << 8);
++        uint16_t pcm = s->analog_am ? x - 16384 : next - x;
++        output[i * 2] = pcm;
++        output[i * 2 + 1] = pcm >> 8;
++    }
++    printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64
++           ",\"seq\":%" PRIu64 ",\"device\":\"baseband\",\"kind\":\"fixture-output\","
++           "\"port\":\"speaker-out\",\"format\":\"s16le-mono\",\"rate\":8000,\"count\":8,"
++           "\"firstSample\":%" PRId64 ",\"crc32\":\"%08" PRIx32 "\"}\n",
++           tick, s->board_seq++, (int64_t)first,
++           uv008_crc32(output, sizeof(output)));
++    fflush(stdout);
++}
++
++static void uv008_m17_rx_tick(M02Uv008 *s, int64_t tick)
++{
++    int64_t offset = tick - s->m17_rx_start;
++
++    if (!s->m17_rx_fixture) {
++        return;
++    }
++    if (offset >= 0 && offset < (int64_t)s->m17_rx_blocks * 32 && offset % 32 == 0 &&
++        s->trx_regs[3] == 0xbff1 && s->trx_regs[0x38] == 0xba44 &&
++        s->trx_regs[0x39] == 0x00db && s->modem_reg[(0x100 - 0x60) / 4] == 0x80 &&
++        s->modem_reg[(0x500 - 0x60) / 4] == 0x0f) {
++        s->m17_rx_bank = s->m17_rx_bank == 1 ? 2 : 1;
++        s->modem_reg[(0x56c - 0x60) / 4] = s->m17_rx_bank;
++        memcpy(s->hrc_ram + (s->m17_rx_bank == 1 ? 0x4e0 : 0x6e0),
++               s->m17_rx_fixture + 16 + (offset / 32) * 512, 512);
++    }
++    if (!(s->modem_reg[(0x80 - 0x60) / 4] & 0x80)) {
++        s->prompt_count = 0;
++        s->prompt_head = 0;
++    } else if (s->prompt_count >= 16) {
++        if (tick >= s->m17_rx_start && !(s->gpio_reg[1][0] & 0x08000000)) {
++            static const char hex[] = "0123456789abcdef";
++            char pcm_hex[33];
++            for (unsigned i = 0; i < 16; i++) {
++                uint8_t byte = s->prompt_fifo[(s->prompt_head + i) % 64];
++                pcm_hex[i * 2] = hex[byte >> 4];
++                pcm_hex[i * 2 + 1] = hex[byte & 0xf];
++            }
++            pcm_hex[32] = '\0';
++            printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64
++                   ",\"seq\":%" PRIu64 ",\"device\":\"baseband\",\"kind\":\"fixture-output\","
++                   "\"port\":\"speaker-out\",\"format\":\"s16le-mono\",\"rate\":8000,\"count\":8,"
++                   "\"firstSample\":%" PRId64 ",\"pcmHex\":\"%s\"}\n",
++                   tick, s->board_seq++, (tick - s->m17_rx_start) * 8, pcm_hex);
++            fflush(stdout);
++        }
++        s->prompt_head = (s->prompt_head + 16) % 64;
++        s->prompt_count -= 16;
++    }
++}
++
++static void uv008_flash_seed_error(const char *path, const char *reason)
++{
++    error_report("invalid UV008 flash seed %s: %s", path, reason);
++    exit(EXIT_FAILURE);
++}
++
++static void uv008_apply_flash_seed(M02Uv008 *s)
++{
++    gchar *contents = NULL;
++    gsize length = 0;
++    const uint8_t *p;
++    const uint8_t *end;
++    uint32_t records;
++
++    if (!s->flash_seed_path) {
++        return;
++    }
++    if (!g_file_get_contents(s->flash_seed_path, &contents, &length, NULL)) {
++        if (!s->flash_seed_required) {
++            return;
++        }
++        error_report("cannot read UV008 flash seed %s", s->flash_seed_path);
++        exit(EXIT_FAILURE);
++    }
++    if (length < 12 || memcmp(contents, UV008_FLASH_SEED_MAGIC, 8) != 0) {
++        uv008_flash_seed_error(s->flash_seed_path, "bad header");
++    }
++    p = (const uint8_t *)contents + 8;
++    end = (const uint8_t *)contents + length;
++    records = uv008_le32(p);
++    p += 4;
++    if (records > UV008_FLASH_SEED_MAX_RECORDS) {
++        uv008_flash_seed_error(s->flash_seed_path, "too many records");
++    }
++    for (uint32_t i = 0; i < records; i++) {
++        uint32_t address;
++        uint32_t bytes;
++        if ((size_t)(end - p) < 8) {
++            uv008_flash_seed_error(s->flash_seed_path, "truncated record header");
++        }
++        address = uv008_le32(p);
++        bytes = uv008_le32(p + 4);
++        p += 8;
++        if ((uint64_t)address + bytes > UV008_FLASH_SIZE) {
++            uv008_flash_seed_error(s->flash_seed_path, "record outside flash");
++        }
++        if ((size_t)(end - p) < bytes) {
++            uv008_flash_seed_error(s->flash_seed_path, "truncated record data");
++        }
++        memcpy(s->flash_data + address, p, bytes);
++        p += bytes;
++    }
++    if (p != end) {
++        uv008_flash_seed_error(s->flash_seed_path, "trailing bytes");
++    }
++    g_free(contents);
++}
++
++static uint32_t uv008_guest_pc(M02Uv008 *s)
++{
++    return CSKY_CPU(s->cpu)->env.pc;
++}
++
++static bool uv008_flash_trace_data_range(uint8_t cmd, uint32_t addr)
++{
++    if (cmd == 0x02 || cmd == 0x20) {
++        return true;
++    }
++    return cmd == 0x03 && addr >= 0x1f000 && addr < 0x22000;
++}
++
++static void uv008_flash_diag(M02Uv008 *s, const char *event,
++                             uint32_t addr, uint32_t tx, uint32_t rx)
++{
++    if (!s->flash_trace) {
++        return;
++    }
++    fprintf(stderr,
++            "UV008_FLASH_DIAG %" PRId64 " %" PRIu64 " %s pc=0x%08x cmd=0x%02x pos=%u addr=0x%06x tx=0x%02x rx=0x%02x\n",
++            uv008_tick_ms(s), s->flash_diag_seq++, event, uv008_guest_pc(s),
++            s->flash_cmd, s->flash_pos, addr, tx, rx);
++}
++
++static bool uv008_flash_trace_command(M02Uv008 *s)
++{
++    return s->flash_trace != 0;
++}
+ 
+ static uint8_t uv008_flash_transfer(M02Uv008 *s, uint8_t tx)
+ {
+     static const uint8_t jedec_id[3] = { 0xef, 0x40, 0x18 }; /* Winbond W25Q128 */
+     static const uint8_t unique_id[8] = { 0x55, 0x56, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01 };
++    uint32_t access_addr = 0;
++    bool trace_byte = false;
++    uint8_t rx = 0xff;
+ 
+     if (s->flash_pos == 0) {
+         s->flash_cmd = tx;
+         s->flash_addr = 0;
+         s->flash_pos = 1;
++        s->flash_xfer_count = 0;
++        s->flash_start_addr = 0;
+         if (tx == 0x06) {
+             s->flash_wel = true;
+         }
++        uv008_flash_diag(s, "cmd", 0, tx, 0xff);
+         return 0xff;
+     }
+ 
+     switch (s->flash_cmd) {
+     case 0x9f: /* JEDEC ID */
+         if (s->flash_pos <= sizeof(jedec_id)) {
+-            return jedec_id[s->flash_pos++ - 1];
++            rx = jedec_id[s->flash_pos++ - 1];
+         }
+-        return 0xff;
++        trace_byte = uv008_flash_trace_command(s);
++        break;
+     case 0x05: /* RDSR1: always idle */
+         s->flash_pos++;
+-        return s->flash_wel ? 0x02 : 0x00;
++        rx = s->flash_wel ? 0x02 : 0x00;
++        trace_byte = uv008_flash_trace_command(s);
++        break;
+     case 0x03: /* READ */
+         if (s->flash_pos <= 3) {
+             s->flash_addr = (s->flash_addr << 8) | tx;
++            if (s->flash_pos == 3) {
++                s->flash_start_addr = s->flash_addr;
++                uv008_flash_diag(s, "read-addr", s->flash_addr, tx, 0xff);
++            }
+             s->flash_pos++;
+-            return 0xff;
++            rx = 0xff;
+         } else {
+-            uint8_t byte = s->flash_data[s->flash_addr & (UV008_FLASH_SIZE - 1)];
++            access_addr = s->flash_addr & (UV008_FLASH_SIZE - 1);
++            rx = s->flash_data[access_addr];
++            trace_byte = uv008_flash_trace_data_range(s->flash_cmd, access_addr);
+             s->flash_addr = (s->flash_addr + 1) & (UV008_FLASH_SIZE - 1);
+             s->flash_pos++;
+-            return byte;
+         }
++        break;
+     case 0x4b: /* UNIQUE ID: 4 dummy bytes then 8 ID bytes */
+         if (s->flash_pos <= 4) {
+             s->flash_pos++;
+-            return 0xff;
+-        }
+-        if (s->flash_pos <= 12) {
+-            return unique_id[s->flash_pos++ - 5];
++            rx = 0xff;
++        } else if (s->flash_pos <= 12) {
++            rx = unique_id[s->flash_pos++ - 5];
+         }
+-        return 0xff;
++        trace_byte = uv008_flash_trace_command(s);
++        break;
+     case 0x20: /* 4 KiB SECTOR ERASE */
+         if (s->flash_pos <= 3) {
+             s->flash_addr = (s->flash_addr << 8) | tx;
++            access_addr = s->flash_addr;
++            trace_byte = true;
+             if (s->flash_pos == 3 && s->flash_wel) {
+                 memset(s->flash_data + (s->flash_addr & ~(0xfffU) & (UV008_FLASH_SIZE - 1)),
+                        0xff, 0x1000);
+                 s->flash_wel = false;
++                uv008_flash_diag(s, "erase", s->flash_addr, tx, 0xff);
+             }
+             s->flash_pos++;
+         }
+-        return 0xff;
++        rx = 0xff;
++        break;
+     case 0x02: /* PAGE PROGRAM */
+         if (s->flash_pos <= 3) {
+             s->flash_addr = (s->flash_addr << 8) | tx;
++            access_addr = s->flash_addr;
++            if (s->flash_pos == 3) {
++                s->flash_start_addr = s->flash_addr;
++                uv008_flash_diag(s, "program-addr", s->flash_addr, tx, 0xff);
++            }
+             s->flash_pos++;
++            trace_byte = true;
+         } else if (s->flash_wel) {
+             uint32_t base = s->flash_addr & ~0xffU;
+             uint32_t off = (s->flash_addr + (s->flash_pos - 4)) & 0xffU;
+-            s->flash_data[(base | off) & (UV008_FLASH_SIZE - 1)] &= tx;
++            access_addr = (base | off) & (UV008_FLASH_SIZE - 1);
++            s->flash_data[access_addr] &= tx;
++            s->flash_pos++;
++            trace_byte = true;
++        } else {
++            access_addr = s->flash_addr;
+             s->flash_pos++;
++            trace_byte = true;
+         }
+-        return 0xff;
++        rx = 0xff;
++        break;
+     case 0x06:
+-        return 0xff;
++        trace_byte = uv008_flash_trace_command(s);
++        rx = 0xff;
++        break;
+     default:
+         fprintf(stderr, "UV008 unexpected flash cmd=%#x pos=%u tx=%#x\n",
+                 s->flash_cmd, s->flash_pos, tx);
+         s->flash_pos++;
+-        return 0xff;
++        rx = 0xff;
++        break;
++    }
++
++    s->flash_xfer_count++;
++    if (trace_byte) {
++        uv008_flash_diag(s, "xfer", access_addr, tx, rx);
+     }
++    return rx;
+ }
+ 
+ static bool uv008_spi0_cfg_offset(hwaddr addr)
+@@ -1036,11 +2041,20 @@ static MemTxResult uv008_spi0_write(void *opaque, hwaddr addr, uint64_t data,
+     }
+     s->spi0_reg[addr / 4] = data;
+     if (addr == 0x10 && (data & 1) == 0) {
++        if (s->flash_trace && s->flash_cmd) {
++            fprintf(stderr,
++                    "UV008_FLASH_DIAG %" PRId64 " %" PRIu64 " deselect pc=0x%08x cmd=0x%02x pos=%u addr=0x%06x tx=0x%02x rx=0x%02x\n",
++                    uv008_tick_ms(s), s->flash_diag_seq++, uv008_guest_pc(s),
++                    s->flash_cmd, s->flash_xfer_count, s->flash_start_addr,
++                    (unsigned)data, 0xff);
++        }
+         if (s->flash_cmd == 0x02) {
+             s->flash_wel = false;
+         }
+         s->flash_pos = 0;
+         s->flash_cmd = 0;
++        s->flash_xfer_count = 0;
++        s->flash_start_addr = 0;
+     }
+     if (addr == 0x08) {
+     }
+@@ -1277,6 +2291,47 @@ static const MemoryRegionOps uv008_timer_ops = {
+     .impl = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++static void uv008_m17_tx_tick(M02Uv008 *s, int64_t tick_ms)
++{
++    if (!s->m17_tx_fixture) {
++        return;
++    }
++    if (s->trx_present && !s->shutdown_requested && s->mic_fixture &&
++        tick_ms % 10 == 0 && tick_ms >= s->mic_start_ms &&
++        tick_ms + 10 <= s->mic_start_ms + s->mic_blocks &&
++        s->trx_regs[3] == 0xc1fe &&
++        (s->modem_reg[(0x80 - 0x60) / 4] & 0x10) &&
++        !(s->pic_pending_lo & (1U << 28))) {
++        uint8_t *pcm = memory_region_get_ram_ptr(&s->aux_ram);
++        memcpy(pcm, s->mic_fixture + 16 + (tick_ms - s->mic_start_ms) * 16, 160);
++        s->pic_pending_lo |= 1U << 28;
++        uv008_pic_update(s);
++    }
++    if (s->trx_present && s->modem_reg[(0x100 - 0x60) / 4] == 2 &&
++        s->modem_reg[(0x400 - 0x60) / 4] == 0x82 &&
++        s->modem_reg[(0x408 - 0x60) / 4] == 0x81 && tick_ms % 30 == 1 &&
++        !(s->pic_pending_lo & (1U << 30))) {
++        static const char hex[] = "0123456789abcdef";
++        const uint8_t *slot = s->hrc_ram + s->m17_tx_bank * 36;
++        char symbols_hex[73];
++
++        for (unsigned i = 0; i < 36; i++) {
++            symbols_hex[i * 2] = hex[slot[i] >> 4];
++            symbols_hex[i * 2 + 1] = hex[slot[i] & 0xf];
++        }
++        symbols_hex[72] = '\0';
++        printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64
++               ",\"seq\":%" PRIu64 ",\"device\":\"baseband\",\"kind\":\"fixture-output\","
++               "\"port\":\"channel-out\",\"format\":\"m17-dibits-msb\",\"rate\":4800,\"count\":144,"
++               "\"bank\":%u,\"symbolsHex\":\"%s\"}\n",
++               tick_ms, s->board_seq++, s->m17_tx_bank, symbols_hex);
++        fflush(stdout);
++        s->m17_tx_bank ^= 1;
++        s->pic_pending_lo |= 1U << 30;
++        uv008_pic_update(s);
++    }
++}
++
+ static void uv008_ms_timer_cb(void *opaque)
+ {
+     M02Uv008 *s = opaque;
+@@ -1292,6 +2347,15 @@ static void uv008_ms_timer_cb(void *opaque)
+         cpu_stop_current();
+     }
+ 
++    if (!s->shutdown_requested) {
++        uv008_fm_fixture_tick(s, tick_ms);
++#ifdef __EMSCRIPTEN__
++        uv008_live_mic_tick(s);
++#endif
++        uv008_analog_fixture_tick(s, tick_ms);
++        uv008_m17_rx_tick(s, tick_ms);
++        uv008_m17_tx_tick(s, tick_ms);
++    }
+     s->ms_deadline_ns += UV008_MS_NS;
+     timer_mod(s->ms_timer, s->ms_deadline_ns);
+ }
+@@ -1403,11 +2467,39 @@ static void m02_reset(void *opaque)
+     fixture->spi0_rx = 0xff;
+     if (fixture->flash_data) {
+         memset(fixture->flash_data, 0xff, UV008_FLASH_SIZE);
++        uv008_apply_flash_seed(fixture);
+     }
+     fixture->flash_cmd = 0;
+     fixture->flash_pos = 0;
+     fixture->flash_addr = 0;
+     fixture->flash_wel = false;
++    fixture->flash_xfer_count = 0;
++    fixture->flash_start_addr = 0;
++    fixture->flash_diag_seq = 0;
++    uv008_trx_reset_registers(fixture);
++    uv008_i2c_reset_decoder(fixture);
++    fixture->trx_diag_seq = 0;
++    fixture->board_seq = 0;
++    fixture->mmio_diag_seq = 0;
++    memset(fixture->modem_reg, 0, sizeof(fixture->modem_reg));
++    memset(fixture->dac_reg, 0, sizeof(fixture->dac_reg));
++    memset(fixture->hrc_ram, 0, sizeof(fixture->hrc_ram));
++    fixture->m17_rx_bank = 0;
++    fixture->m17_tx_bank = 0;
++#ifdef __EMSCRIPTEN__
++    fixture->live_mic_tick_index = UV008_LIVE_MIC_CACHE_BLOCKS;
++    memset(fixture->live_mic_cached, 0, sizeof(fixture->live_mic_cached));
++    fixture->live_mic_cached_gen = 0;
++    fixture->live_mic_blocks = 0;
++    qatomic_set(&uv008_live_mic[3], 0);
++    qatomic_set(&uv008_live_mic[44], 0);
++    for (unsigned i = 0; i < UV008_MIC_8K_BLOCK_BYTES; i++) {
++        uv008_live_mic_output[i] = 0;
++    }
++#endif
++    fixture->prompt_head = 0;
++    fixture->prompt_count = 0;
++    memset(fixture->prompt_fifo, 0, sizeof(fixture->prompt_fifo));
+     memset(fixture->pic_reg, 0, sizeof(fixture->pic_reg));
+     fixture->pic_pending_lo = 0;
+     fixture->pic_pending_hi = 0;
+@@ -1454,6 +2546,77 @@ static void m02_init(MachineState *machine)
+     Object *cpu = object_new(machine->cpu_type);
+     MemoryRegion *sysmem = get_system_memory();
+     ssize_t image_len = -1;
++#ifndef __EMSCRIPTEN__
++    const char *profile = getenv("UV008_TRX_PROFILE");
++
++    if (profile && strcmp(profile, "uv008-v9.6-control-v1") != 0) {
++        error_report("unsupported UV008 transceiver profile: %s", profile);
++        exit(EXIT_FAILURE);
++    }
++    fixture->trx_present = profile != NULL;
++    fixture->mic_fixture_path = g_getenv("UV008_MIC_FIXTURE_PATH");
++    fixture->analog_fixture_path = g_getenv("UV008_ANALOG_FIXTURE_PATH");
++    fixture->m17_rx_path = g_getenv("UV008_M17_RX_PATH");
++    fixture->m17_tx_fixture = g_getenv("UV008_M17_TX") &&
++        strcmp(g_getenv("UV008_M17_TX"), "1") == 0;
++    if (fixture->mic_fixture_path && !fixture->trx_present) {
++        error_report("UV008 microphone fixture requires the control profile");
++        exit(EXIT_FAILURE);
++    }
++    if (fixture->analog_fixture_path && !fixture->trx_present) {
++        error_report("UV008 analog fixture requires the control profile");
++        exit(EXIT_FAILURE);
++    }
++    if (fixture->m17_rx_path && !fixture->trx_present) {
++        error_report("UV008 M17 RX fixture requires the control profile");
++        exit(EXIT_FAILURE);
++    }
++#else
++    fixture->trx_present = g_file_test("/uv008-fm-profile-v1", G_FILE_TEST_IS_REGULAR);
++    if (fixture->trx_present) {
++        if (g_file_test("/uv008-mic-fixture", G_FILE_TEST_IS_REGULAR)) {
++            fixture->mic_fixture_path = "/uv008-mic-fixture";
++        }
++        if (g_file_test("/uv008-analog-fixture", G_FILE_TEST_IS_REGULAR)) {
++            fixture->analog_fixture_path = "/uv008-analog-fixture";
++        }
++        if (g_file_test("/uv008-m17-rx", G_FILE_TEST_IS_REGULAR)) {
++            fixture->m17_rx_path = "/uv008-m17-rx";
++        }
++    }
++    fixture->m17_tx_fixture = g_file_test("/uv008-m17-tx", G_FILE_TEST_IS_REGULAR);
++    if (g_file_test("/uv008-live-mic-v1", G_FILE_TEST_IS_REGULAR)) {
++        g_autofree gchar *live_flash = NULL;
++        g_autofree gchar *live_flash_hash = NULL;
++        gsize live_flash_size = 0;
++
++        if (!fixture->trx_present) {
++            error_report("UV008 live microphone requires the control profile");
++            exit(EXIT_FAILURE);
++        }
++        if (g_file_test("/uv008-mic-fixture", G_FILE_TEST_IS_REGULAR) ||
++            g_file_test("/uv008-analog-fixture", G_FILE_TEST_IS_REGULAR) ||
++            g_file_test("/uv008-m17-rx", G_FILE_TEST_IS_REGULAR) ||
++            g_file_test("/uv008-m17-tx", G_FILE_TEST_IS_REGULAR) ||
++            g_file_test("/uv008-schedule", G_FILE_TEST_IS_REGULAR)) {
++            error_report("UV008 live microphone cannot be combined with fixture or schedule inputs");
++            exit(EXIT_FAILURE);
++        }
++        if (!g_file_get_contents("/uv008-flash-seed", &live_flash,
++                                 &live_flash_size, NULL)) {
++            error_report("UV008 live microphone requires the valid flash seed");
++            exit(EXIT_FAILURE);
++        }
++        live_flash_hash = g_compute_checksum_for_data(
++            G_CHECKSUM_SHA256, live_flash, live_flash_size);
++        if (g_strcmp0(live_flash_hash,
++                      "6a9c3b1c46032dc0085d3b06e74a28c266720866f5bc2ae1e009e7f4621ba6fa")) {
++            error_report("UV008 live microphone requires the valid flash seed");
++            exit(EXIT_FAILURE);
++        }
++        fixture->live_mic_enabled = true;
++    }
++#endif
+ 
+     object_property_set_bool(cpu, "realized", true, &error_fatal);
+     fixture->cpu = CPU(cpu);
+@@ -1473,8 +2636,16 @@ static void m02_init(MachineState *machine)
+                           fixture, "m02.uv008.watchdog", 0x18);
+     memory_region_add_subregion(sysmem, UV008_WATCHDOG_BASE, &fixture->watchdog);
+     memory_region_init_io(&fixture->clock, NULL, &uv008_clock_ops,
+-                          fixture, "m02.uv008.clock", 0x60);
++                          fixture, "m02.uv008.clock", fixture->trx_present ? 0x600 : 0x60);
+     memory_region_add_subregion(sysmem, UV008_CLOCK_BASE, &fixture->clock);
++    if (fixture->trx_present) {
++        memory_region_init_io(&fixture->hrc, NULL, &uv008_hrc_ops, fixture,
++                              "m02.uv008.hrc", sizeof(fixture->hrc_ram));
++        memory_region_add_subregion(sysmem, 0x16000000, &fixture->hrc);
++        memory_region_init_io(&fixture->dac, NULL, &uv008_dac_ops, fixture,
++                              "m02.uv008.dac", 0x14);
++        memory_region_add_subregion(sysmem, 0x140f0000, &fixture->dac);
++    }
+     for (size_t bank = 0; bank < ARRAY_SIZE(uv008_gpio_base); bank++) {
+         fixture->gpio_bank[bank].s = fixture;
+         fixture->gpio_bank[bank].bank = bank;
+@@ -1505,9 +2676,19 @@ static void m02_init(MachineState *machine)
+ #ifdef __EMSCRIPTEN__
+     fixture->ui_input_path = "/uv008-input";
+     fixture->ui_fb_path = "/uv008-fb.bin";
++    fixture->flash_seed_path = fixture->trx_present ? "/uv008-flash-seed" : NULL;
++    fixture->flash_seed_required = false;
++    fixture->flash_trace = 0;
++    fixture->trx_trace = false;
++    fixture->mmio_trace = false;
+ #else
+     fixture->ui_input_path = getenv("UV008_INPUT_PATH");
+     fixture->ui_fb_path = getenv("UV008_FB_BIN_PATH");
++    fixture->flash_seed_path = getenv("UV008_FLASH_SEED_PATH");
++    fixture->flash_seed_required = fixture->flash_seed_path != NULL;
++    fixture->flash_trace = getenv("UV008_FLASH_TRACE") ? 1 : 0;
++    fixture->trx_trace = getenv("UV008_TRX_TRACE") != NULL;
++    fixture->mmio_trace = getenv("UV008_MMIO_TRACE") != NULL;
+ #endif
+     if (fixture->ui_input_path || fixture->ui_fb_path) {
+         fixture->ui_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, uv008_ui_timer_cb, fixture);
+@@ -1521,6 +2702,47 @@ static void m02_init(MachineState *machine)
+         error_report("m02-uv008 requires a nonempty raw -kernel image");
+         exit(EXIT_FAILURE);
+     }
++    if (fixture->trx_present) {
++        const uint8_t *image = rom_ptr(M02_UV008_IMAGE_ADDRESS, image_len);
++        g_autofree gchar *hash = image ? g_compute_checksum_for_data(
++            G_CHECKSUM_SHA256, image, image_len) : NULL;
++
++        if (g_strcmp0(hash, "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e")) {
++            error_report("unsupported firmware for uv008-v9.6-control-v1");
++            exit(EXIT_FAILURE);
++        }
++    }
++    uv008_load_mic_fixture(fixture);
++    uv008_load_analog_fixture(fixture);
++    uv008_load_m17_rx_fixture(fixture);
++    if (fixture->m17_tx_fixture) {
++        if (!fixture->trx_present || !fixture->mic_fixture) {
++            error_report("UV008 M17 TX fixture requires the control profile and microphone fixture");
++            exit(EXIT_FAILURE);
++        }
++        g_autofree gchar *mic_hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
++            fixture->mic_fixture, 16 + fixture->mic_blocks * UV008_MIC_8K_BLOCK_BYTES);
++        if (fixture->mic_start_ms != 8050 || fixture->mic_blocks != 4400 ||
++            g_strcmp0(mic_hash, "9cba21abc395fb768d5cc75c8d56daf136958eb5607c4a8ce5679b4d0ce8ef35")) {
++            error_report("UV008 M17 TX fixture requires the pinned microphone fixture");
++            exit(EXIT_FAILURE);
++        }
++    }
++    if (fixture->m17_rx_fixture) {
++        g_autofree gchar *m17_rx_hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
++            fixture->m17_rx_fixture, 16 + fixture->m17_rx_blocks * 512);
++        if (g_strcmp0(m17_rx_hash, "775f9bbf566af20cd2be3125f4d672078b0db052f00b83e7907ab2fa0a991514") &&
++            g_strcmp0(m17_rx_hash, "f8f41695b9550fa56144b7bc2832667cf33b69f28130f115973c0a28d3d78b63")) {
++            error_report("unsupported UV008 M17 RX fixture");
++            exit(EXIT_FAILURE);
++        }
++    }
++#ifdef __EMSCRIPTEN__
++    if (fixture->live_mic_enabled) {
++        printf("UV008_LIVE_MIC %" PRIuPTR "\n", (uintptr_t)uv008_live_mic);
++        fflush(stdout);
++    }
++#endif
+     qemu_register_reset(m02_reset, fixture);
+ }
+ 

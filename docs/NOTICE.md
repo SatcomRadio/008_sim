@@ -32,12 +32,16 @@ The QEMU-derived runtime is built with these reviewable simulator patches from t
 - `engine/m01b/patches/0001-m01b-fixture-machine.patch`
 - `engine/m01b/patches/0002-m01b-wasm-budget.patch`
 - `engine/m02/patches/0001-m02-uv008-machine.patch`
+- `engine/m02/patches/0002-m04-deterministic-clock-and-observations.patch`
+- `engine/m02/patches/0003-m05-flash-fixture-and-trx-control.patch`
 
 ## Licenses and source availability
 
 QEMU as a whole is distributed under the GNU General Public License, version 2 (GPL-2.0). Individual QEMU components carry compatible per-file licenses, including LGPL-2.1 for applicable libraries and permissive licenses for selected files; consult the upstream `COPYING`, `LICENSE`, and per-file SPDX notices for exact terms. The csky-qemu overlay likewise documents per-file GPL/LGPL/all-permissive terms.
 
 Corresponding source is available from this repository together with the exact pinned upstream source commits and patch files listed above. Recipients redistributing these QEMU-derived `.wasm` or JavaScript loader assets must preserve applicable notices and satisfy GPL-2.0/LGPL-2.1 source-code and copyleft obligations.
+
+The M17 RX test uses synthetic reference frames from OpenDMR `m17/data/m17_tone1k.txt` at `722edb305b5a532666d800f57c9326c41e72f0f3`. Copyright (C) 2026 Junqiang Shi, VA3BPF / BG8AM. These reference frames are separate from QEMU and radio firmware. The applicable OpenDMR notice, terms, and disclaimer are in [OpenDMR-M17-reference.txt](./OpenDMR-M17-reference.txt).
 
 ## Firmware exclusion
 

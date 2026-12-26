@@ -237,6 +237,23 @@ UV008_FIRMWARE_IMAGE=/path/to/OpenDMR_UV008_v9.6.bin node --test test/m04-replay
 
 If the firmware image is absent, the hardware-dependent tests are skipped with an explicit message.
 
+## M05 firmware validation status
+
+The opt-in `uv008.scenario.v3` fixture checks the exact OpenDMR UV008 v9.6 image's calibration, transceiver control, and codec-to-FM routing. It uses synthetic calibration, not a real radio calibration. It scores deterministic 8 kHz PCM at the ideal modulation input against a fixed reference; it does not model or measure RF power, analog deviation, or microphone hardware.
+
+```sh
+node cli.mjs uv008 replay --image "$UV008_FIRMWARE_IMAGE" \
+  --scenario fixtures/m05/fm-tx-tone.json --engine native --speed accelerated --icount-shift 4
+```
+
+At shift 4, native and Node Wasm FM TX replay matched at both speeds. The pinned FM RX and AM RX fixtures (`fixtures/m05/fm-rx-tone.json` and `fixtures/m05/am-rx-tone.json`) score separate ideal speaker routes with known tones, detuned controls, and altered input. These fixtures do not measure receiver sensitivity. In Firefox, select the local firmware file, load a firmware fixture, then click **Replay Scenario**. Fixture replay does not request microphone permission. Scrubbing shows fixture capture and, for FM TX, the firmware-observed center frequency; occupied bandwidth and power are not displayed. CLI `inspect` and MCP `uv008_get_timeline` expose the same tick-bounded validation separately from canonical input/register/frame events.
+
+The M17 TX fixture checks actual modem dibits, CRC-valid link setup, stream sequencing, termination, and the Codec 2 pitch field. The M17 RX fixture starts with synthetic discriminator samples and checks the timed PCM produced by the firmware's prompt FIFO. Both deterministic M17 replays matched across native and Node Wasm at normal and accelerated speeds at shift 4. The shared runtime scores M17 TX framing and pitch. To also score decoded synthetic audio, save the M17 TX replay JSON and run `python3 scripts/check-m05-m17-tx-audio.py capture.json /path/to/pinned/OpenDMR` on Linux (Git, host C compiler, and `libcodec2.so.1.2` required). In Firefox, **Play captured M17 RX audio** plays the validated speaker-out PCM; it does not monitor the microphone.
+
+For live FM in Firefox, select **Wasm (in-browser)**, check **Boot with live FM microphone port (Wasm)**, boot the pinned image, dismiss the startup screen and click **Enable mic**. Hold **PTT** to feed the same firmware-gated FM codec route as the fixture. Browser input stays volatile and local; it is not monitored or exported. The native browser microphone meter is preview-only.
+
+The profile is disabled for ordinary replay. The legacy PTT preview and v2 scenarios are not firmware validation.
+
 ## QEMU source builds and provenance
 
 M01b/M02 QEMU source inputs are pinned in `engine/m01b/sources.lock` and prepared in ignored `build/` directories. The checkout preparation scripts verify pinned csky-qemu and upstream QEMU commits, install the overlay, apply reviewable patches, and generate board headers. They do not install toolchains.

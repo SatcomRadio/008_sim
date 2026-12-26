@@ -30,7 +30,11 @@
  * session-level boot/stop lifecycle; the POWER control here is the closest
  * firmware-visible input bit and is exerciseable like any side button.
  */
+import { validateTxConfig } from './tx-model.mjs';
+import { FM_TX_SCENARIO_VERSION, validateFmTxScenario } from './fm-tx-validation.mjs';
+
 export const SCENARIO_SCHEMA_VERSION = 'uv008.scenario.v1';
+export const SCENARIO_SCHEMA_VERSION_V2 = 'uv008.scenario.v2';
 
 export const keypadControlMasks = Object.freeze({
   RIGHT: 1 << 0,
@@ -88,13 +92,13 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function fail(message) {
-  throw new Error(`Invalid ${SCENARIO_SCHEMA_VERSION} scenario: ${message}`);
+function fail(message, schemaVersion = SCENARIO_SCHEMA_VERSION) {
+  throw new Error(`Invalid ${schemaVersion} scenario: ${message}`);
 }
 
-function requireInteger(value, label, { minimum = 0 } = {}) {
+function requireInteger(value, label, { minimum = 0, schemaVersion = SCENARIO_SCHEMA_VERSION } = {}) {
   if (!Number.isSafeInteger(value) || value < minimum) {
-    fail(`${label} must be an integer >= ${minimum}`);
+    fail(`${label} must be an integer >= ${minimum}`, schemaVersion);
   }
 }
 
@@ -201,42 +205,42 @@ export function validateNoFirmwareBytes(raw) {
   return true;
 }
 
-function validateControlEvent(event, index) {
+function validateControlEvent(event, index, schemaVersion = SCENARIO_SCHEMA_VERSION) {
   const label = `inputs[${index}]`;
-  if (!isPlainObject(event)) fail(`${label} must be an object`);
-  requireInteger(event.tickMs, `${label}.tickMs`);
-  requireInteger(event.seq, `${label}.seq`);
+  if (!isPlainObject(event)) fail(`${label} must be an object`, schemaVersion);
+  requireInteger(event.tickMs, `${label}.tickMs`, { schemaVersion });
+  requireInteger(event.seq, `${label}.seq`, { schemaVersion });
   if (typeof event.control !== 'string' || !CONTROL_NAME_SET.has(event.control)) {
-    fail(`${label}.control is not a known UV008 control name`);
+    fail(`${label}.control is not a known UV008 control name`, schemaVersion);
   }
   if (event.pressed !== undefined && typeof event.pressed !== 'boolean') {
-    fail(`${label}.pressed must be a boolean when present`);
+    fail(`${label}.pressed must be a boolean when present`, schemaVersion);
   }
 
   const kind = controlKinds[event.control];
   if ((kind === 'keypad' || kind === 'button') && typeof event.pressed !== 'boolean') {
-    fail(`${label}.pressed is required for ${event.control}`);
+    fail(`${label}.pressed is required for ${event.control}`, schemaVersion);
   }
   if (kind === 'power' && typeof event.pressed !== 'boolean') {
-    fail(`${label}.pressed is required for POWER`);
+    fail(`${label}.pressed is required for POWER`, schemaVersion);
   }
 
   if (kind === 'rotary') {
     if (event.pressed !== undefined) {
-      fail(`${label}.pressed is meaningless for ${event.control}`);
+      fail(`${label}.pressed is meaningless for ${event.control}`, schemaVersion);
     }
     if (event.value !== undefined && (!Number.isSafeInteger(event.value) || event.value < 1)) {
-      fail(`${label}.value must be a positive integer detent count for ${event.control}`);
+      fail(`${label}.value must be a positive integer detent count for ${event.control}`, schemaVersion);
     }
   } else if (kind === 'volume') {
     if (event.pressed !== undefined) {
       fail(`${label}.pressed is meaningless for VOLUME`);
     }
     if (!Number.isSafeInteger(event.value) || event.value < 0 || event.value > 32) {
-      fail(`${label}.value is required and must be an integer in the range 0..32 for VOLUME`);
+      fail(`${label}.value is required and must be an integer in the range 0..32 for VOLUME`, schemaVersion);
     }
   } else if (event.value !== undefined) {
-    fail(`${label}.value is meaningless for ${event.control}`);
+    fail(`${label}.value is meaningless for ${event.control}`, schemaVersion);
   }
 }
 
@@ -251,8 +255,10 @@ function validateControlEvent(event, index) {
  */
 export function normalizeScenario(raw) {
   if (!isPlainObject(raw)) fail('scenario must be an object');
-  if (raw.schemaVersion !== SCENARIO_SCHEMA_VERSION) {
-    fail(`schemaVersion must be exactly "${SCENARIO_SCHEMA_VERSION}"`);
+  const schemaVersion = raw.schemaVersion;
+  if (schemaVersion !== SCENARIO_SCHEMA_VERSION && schemaVersion !== SCENARIO_SCHEMA_VERSION_V2 &&
+      schemaVersion !== FM_TX_SCENARIO_VERSION) {
+    fail(`schemaVersion must be exactly "${SCENARIO_SCHEMA_VERSION}", "${SCENARIO_SCHEMA_VERSION_V2}", or "${FM_TX_SCENARIO_VERSION}"`);
   }
   validateNoFirmwareBytes(raw);
 
@@ -263,7 +269,7 @@ export function normalizeScenario(raw) {
   if (!Number.isSafeInteger(raw.seed) || raw.seed < 0) {
     fail('seed must be a non-negative integer');
   }
-  requireInteger(raw.stopTickMs, 'stopTickMs');
+  requireInteger(raw.stopTickMs, 'stopTickMs', { schemaVersion });
   if (!isPlainObject(raw.firmwareRef)) fail('firmwareRef must be an object');
   if (raw.firmwareRef.expectedSha256 !== undefined) {
     if (typeof raw.firmwareRef.expectedSha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(raw.firmwareRef.expectedSha256)) {
@@ -274,7 +280,7 @@ export function normalizeScenario(raw) {
 
   const seenOrder = new Set();
   raw.inputs.forEach((event, index) => {
-    validateControlEvent(event, index);
+    validateControlEvent(event, index, schemaVersion);
     const key = `${event.tickMs}\0${event.seq}`;
     if (seenOrder.has(key)) {
       fail(`duplicate input ordering pair (tickMs=${event.tickMs}, seq=${event.seq})`);
@@ -282,6 +288,21 @@ export function normalizeScenario(raw) {
     seenOrder.add(key);
   });
 
+  if (schemaVersion === SCENARIO_SCHEMA_VERSION_V2) {
+    if (!isPlainObject(raw.tx)) fail('tx must be an object', schemaVersion);
+    try {
+      validateTxConfig(raw.tx);
+    } catch (error) {
+      fail(error.message.replace(/^Invalid modeled transmit configuration: /, ''), schemaVersion);
+    }
+    raw.inputs.forEach((event, index) => {
+      if (event.control === 'PTT' && event.tickMs > raw.stopTickMs) {
+        fail(`inputs[${index}].tickMs for a PTT edge must be within [0, stopTickMs]`, schemaVersion);
+      }
+    });
+  }
+
+  if (schemaVersion === FM_TX_SCENARIO_VERSION) validateFmTxScenario(raw);
   const copy = deepSortObject(raw);
   if (copy.firmwareRef.expectedSha256 !== undefined) {
     copy.firmwareRef.expectedSha256 = copy.firmwareRef.expectedSha256.toLowerCase();

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "uv008.scenario.v3",
+  "name": "m05-firmware-fm-rx-tone",
+  "initialState": { "mode": "reset" },
+  "seed": 0,
+  "stopTickMs": 12000,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "validation": { "profile": "uv008-v9.6-control-v1", "caseId": "fm-rx-tone" },
+  "inputs": [
+    { "tickMs": 3000, "seq": 0, "control": "MENU_OK", "pressed": true },
+    { "tickMs": 3130, "seq": 1, "control": "MENU_OK", "pressed": false }
+  ]
+}

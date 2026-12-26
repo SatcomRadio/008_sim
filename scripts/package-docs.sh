@@ -25,18 +25,36 @@ for file in \
     build/m02/wasm/qemu-system-cskyv2.wasm \
     src/scenario.mjs \
     src/session.mjs \
+    src/tx-model.mjs \
+    src/tx-audio.mjs \
+    src/fm-tx-validation.mjs \
+    src/m17-rx-validation.mjs \
+    src/m17-tx-validation.mjs \
     fixtures/m04/menu-ok-scenario.json \
     fixtures/m04/rotary-scenario.json \
+    fixtures/m05/tx-ptt-scenario.json \
+    fixtures/m05/fm-tx-tone.json \
+    fixtures/m05/fm-rx-tone.json \
+    fixtures/m05/am-rx-tone.json \
+    fixtures/m05/m17-rx-tone.json \
+    fixtures/m05/m17-tx-tone.json \
     docs/NOTICE.md \
     docs/coi-serviceworker.js \
     docs/index.html \
     docs/m01.html \
     docs/m02.html \
     docs/app.mjs \
-    docs/m02.mjs
+    docs/m02.mjs \
+    docs/mic-input.mjs \
+    docs/mic-worklet.js
 do
     require_file "$file"
 done
+
+if ! LC_ALL=C grep -aFq 'UV008_LIVE_MIC ' build/m02/wasm/qemu-system-cskyv2.wasm; then
+    echo 'package-docs: M02 Wasm lacks the live microphone board port; rebuild with scripts/build-m02-wasm.sh' >&2
+    exit 1
+fi
 
 rm -rf docs/runtime
 mkdir -p docs/runtime/m01 docs/runtime/m01b/wasm docs/runtime/m02/wasm docs/runtime/m04
@@ -55,8 +73,19 @@ cp build/m02/wasm/qemu-system-cskyv2.js docs/runtime/m02/wasm/qemu-system-cskyv2
 cp build/m02/wasm/qemu-system-cskyv2.wasm docs/runtime/m02/wasm/qemu-system-cskyv2.wasm
 cp src/scenario.mjs docs/runtime/m04/scenario.mjs
 cp src/session.mjs docs/runtime/m04/session.mjs
+cp src/tx-model.mjs docs/runtime/m04/tx-model.mjs
+cp src/tx-audio.mjs docs/runtime/m04/tx-audio.mjs
+cp src/fm-tx-validation.mjs docs/runtime/m04/fm-tx-validation.mjs
+cp src/m17-rx-validation.mjs docs/runtime/m04/m17-rx-validation.mjs
+cp src/m17-tx-validation.mjs docs/runtime/m04/m17-tx-validation.mjs
 cp fixtures/m04/menu-ok-scenario.json docs/runtime/m04/menu-ok-scenario.json
 cp fixtures/m04/rotary-scenario.json docs/runtime/m04/rotary-scenario.json
+cp fixtures/m05/tx-ptt-scenario.json docs/runtime/m04/tx-ptt-scenario.json
+cp fixtures/m05/fm-tx-tone.json docs/runtime/m04/fm-tx-tone.json
+cp fixtures/m05/fm-rx-tone.json docs/runtime/m04/fm-rx-tone.json
+cp fixtures/m05/am-rx-tone.json docs/runtime/m04/am-rx-tone.json
+cp fixtures/m05/m17-rx-tone.json docs/runtime/m04/m17-rx-tone.json
+cp fixtures/m05/m17-tx-tone.json docs/runtime/m04/m17-tx-tone.json
 
 python3 - <<'PY'
 import json
@@ -71,8 +100,12 @@ replacements = {
         ("../engine/m01b/board.json", "./board.json"),
         ("../engine/m01b/worker.mjs", "./worker.mjs"),
     ],
+    Path('docs/runtime/m02/bridge.mjs'): [
+        ("../../src/fm-tx-validation.mjs", "../m04/fm-tx-validation.mjs"),
+    ],
     Path('docs/runtime/m02/worker.mjs'): [
         ("../../build/m02/wasm/qemu-system-cskyv2.js", "./wasm/qemu-system-cskyv2.js"),
+        ("../../src/fm-tx-validation.mjs", "../m04/fm-tx-validation.mjs"),
     ],
 }
 for path, edits in replacements.items():
@@ -110,10 +143,20 @@ for path in sorted(Path('docs/runtime/m04').glob('*.mjs')):
 if m04_errors:
     raise SystemExit('package-docs: invalid m04 module imports:\n' + '\n'.join(m04_errors))
 
-for fixture in ['menu-ok-scenario.json', 'rotary-scenario.json']:
+fixture_schemas = {
+    'menu-ok-scenario.json': 'uv008.scenario.v1',
+    'rotary-scenario.json': 'uv008.scenario.v1',
+    'tx-ptt-scenario.json': 'uv008.scenario.v2',
+    'fm-tx-tone.json': 'uv008.scenario.v3',
+    'fm-rx-tone.json': 'uv008.scenario.v3',
+    'am-rx-tone.json': 'uv008.scenario.v3',
+    'm17-rx-tone.json': 'uv008.scenario.v3',
+    'm17-tx-tone.json': 'uv008.scenario.v3',
+}
+for fixture, schema in fixture_schemas.items():
     path = Path('docs/runtime/m04') / fixture
     data = json.loads(path.read_text())
-    if data.get('schemaVersion') != 'uv008.scenario.v1':
+    if data.get('schemaVersion') != schema:
         raise SystemExit(f'package-docs: invalid scenario schema in {path}')
 
 bins = [str(path) for path in Path('docs').rglob('*.bin')]
@@ -135,6 +178,10 @@ patterns = [
     re.compile(r'\bnew\s+URL\s*\(\s*["\']([^"\']+)["\']\s*,\s*import\.meta\.url\s*\)'),
 ]
 errors = []
+fm_validation_parent_import_files = {
+    (root / 'runtime/m02/bridge.mjs').resolve(),
+    (root / 'runtime/m02/worker.mjs').resolve(),
+}
 for path in sorted(root.rglob('*')):
     if path.suffix not in {'.html', '.js', '.mjs'} or not path.is_file():
         continue
@@ -159,9 +206,11 @@ for path in sorted(root.rglob('*')):
             if not target.exists():
                 errors.append(f'{path}: unresolved reference {ref}')
     if '../' in text and not generated:
-        for match in re.finditer(r'["\']([^"\']*\.\./[^"\']*)["\']', text):
+        for match in re.finditer(r'["\']([^"\'\r\n]*\.\./[^"\'\r\n]*)["\']', text):
             ref = match.group(1)
             if not ref.startswith(('data:', 'http:', 'https:')):
+                if ref == '../m04/fm-tx-validation.mjs' and path.resolve() in fm_validation_parent_import_files:
+                    continue
                 errors.append(f'{path}: parent traversal reference {ref}')
 if errors:
     raise SystemExit('package-docs: invalid docs asset references:\n' + '\n'.join(errors))

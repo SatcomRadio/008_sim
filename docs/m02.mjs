@@ -5,6 +5,12 @@ import {
   normalizeScenario,
 } from './runtime/m04/scenario.mjs';
 import { createSimulatorSession } from './runtime/m04/session.mjs';
+import {
+  TX_WATERFALL_BIN_COUNT,
+  validateTxConfig,
+} from './runtime/m04/tx-model.mjs';
+import { createTxMicrophoneInput } from './mic-input.mjs';
+import { FM_TX_SCENARIO_VERSION } from './runtime/m04/fm-tx-validation.mjs';
 
 const imageInput = document.querySelector('#image');
 const engineSelect = document.querySelector('#engine');
@@ -26,11 +32,35 @@ const saveScenarioButton = document.querySelector('#save-scenario');
 const replaySpeedSelect = document.querySelector('#replay-speed');
 const replayScenarioButton = document.querySelector('#replay-scenario');
 const scenarioStatusNode = document.querySelector('#scenario-status');
+const fmValidationStatusNode = document.querySelector('#fm-validation-status');
+const playFixtureAudioButton = document.querySelector('#play-fixture-audio');
+const fixtureAudioStatusNode = document.querySelector('#fixture-audio-status');
+const fmValidationCapture = document.querySelector('#fm-validation-capture');
+const fmValidationContext = fmValidationCapture.getContext('2d');
+const fmValidationFrequency = document.querySelector('#fm-validation-frequency');
+const fmValidationFrequencyContext = fmValidationFrequency.getContext('2d');
 const registersTable = document.querySelector('#registers');
 const timelineScrub = document.querySelector('#timeline-scrub');
 const timelineTick = document.querySelector('#timeline-tick');
 const timelineLiveButton = document.querySelector('#timeline-live');
 const timelineEventsNode = document.querySelector('#timeline-events');
+const txCenterInput = document.querySelector('#tx-center');
+const txBandwidthInput = document.querySelector('#tx-bandwidth');
+const txPowerInput = document.querySelector('#tx-power');
+const txAudioFixtureSelect = document.querySelector('#tx-audio-fixture');
+const txSensitivityInput = document.querySelector('#tx-sensitivity');
+const txModelStatus = document.querySelector('#tx-model-status');
+const micEnableButton = document.querySelector('#mic-enable');
+const micDisableButton = document.querySelector('#mic-disable');
+const micStateOutput = document.querySelector('#mic-state');
+const liveFmMicCheckbox = document.querySelector('#live-fm-mic');
+const liveMicStatus = document.querySelector('#live-mic-status');
+const txMeter = document.querySelector('#tx-meter');
+const txActiveState = document.querySelector('#tx-active-state');
+const txWaterfallCanvas = document.querySelector('#tx-waterfall');
+const txWaterfallContext = txWaterfallCanvas.getContext('2d', { alpha: false });
+const txAudioCanvas = document.querySelector('#tx-audio-lane');
+const txAudioContext = txAudioCanvas.getContext('2d', { alpha: false });
 
 const FRAME_WIDTH = 160;
 const FRAME_HEIGHT = 128;
@@ -53,9 +83,13 @@ const REGISTER_ADDRESSES = Object.freeze({
 });
 const REPLAY_ICOUNT_SHIFT = 4;
 const REPLAY_TIMEOUT_MS = 180000;
+const FIRMWARE_REPLAY_TIMEOUT_MS = 360000;
 const UI_REFRESH_MS = 80;
 const TIMELINE_FULL_EVENT_LIMIT = 5000;
 const GPIO1_TIMELINE_SAMPLE_MS = 100;
+const TX_WATERFALL_ROWS = 138;
+const TX_PREVIEW_Y = 142;
+const TX_AUDIO_WINDOW_MS = 1000;
 
 const imageData = context.createImageData(FRAME_WIDTH, FRAME_HEIGHT);
 
@@ -99,6 +133,17 @@ const metrics = {
   logicalFrameHashes: [],
   scenarioLoaded: false,
   scenarioName: null,
+  txModeled: false,
+  txActive: false,
+  txRows: 0,
+  txTransitions: 0,
+  txCenterHz: null,
+  txBandwidthHz: null,
+  txRelativePower: null,
+  txAudioFixtureId: null,
+  txAudioBlocks: 0,
+  txAudioSamples: 0,
+  micState: 'disabled',
   errorCount: 0,
   lastError: null,
 };
@@ -113,6 +158,9 @@ globalThis.m04TimelineSnapshot = () => {
     return copy;
   });
 };
+globalThis.m05TransmitSnapshot = (tickMs = undefined) => session?.getTransmit?.({
+  throughTickMs: tickMs ?? maxObservedTick ?? 0,
+}) ?? null;
 
 let adapter = null;
 let session = null;
@@ -135,6 +183,13 @@ const pendingTimelineEvents = [];
 const registerRows = new Map();
 const gpio1TimelineSampleTicks = new Map();
 const activePhysicalControls = new Set();
+let pttLocalHeld = false;
+let pttBurstSerial = 0;
+let microphoneState = 'disabled';
+let microphoneInput = null;
+let fixturePlayback = null;
+let bootedLiveFmMic = false;
+let liveMicStatusTimer = null;
 
 function hex32(value) {
   return `0x${(Number(value) >>> 0).toString(16).padStart(8, '0')}`;
@@ -169,7 +224,169 @@ function fnv1a(bytes) {
   return hash.toString(16).padStart(8, '0');
 }
 
+function renderFmValidationCapture(validation) {
+  fmValidationCapture.hidden = !validation;
+  if (!validation) return;
+  const { width, height } = fmValidationCapture;
+  const start = Math.max(0, validation.throughTickMs - 500);
+  fmValidationContext.fillStyle = '#02070b';
+  fmValidationContext.fillRect(0, 0, width, height);
+  fmValidationContext.fillStyle = '#5bd3ff';
+  for (const event of validation.observations) {
+    if (event.kind !== 'fixture-output' || event.tickMs < start) continue;
+    fmValidationContext.fillRect(Math.floor((event.tickMs - start) * (width - 1) / 500), 6, 1, 24);
+  }
+  fmValidationContext.fillStyle = '#9fb1ba';
+  fmValidationContext.font = '11px monospace';
+  fmValidationContext.fillText(`Fixture output only | ${start}..${validation.throughTickMs} ms`, 8, height - 8);
+}
+
+function renderFmValidationFrequency(validation) {
+  fmValidationFrequency.hidden = !validation || Boolean(validation.mode);
+  if (fmValidationFrequency.hidden) return;
+  const ctx = fmValidationFrequencyContext;
+  const { width, height } = fmValidationFrequency;
+  const windowMs = 500;
+  const start = Math.max(0, validation.throughTickMs - windowMs);
+  const left = 74;
+  const plotHeight = height - 24;
+  const minHz = 144_000_000;
+  const maxHz = 144_256_000;
+  let low;
+  let high;
+  ctx.fillStyle = '#02070b';
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = '#30414c';
+  ctx.strokeRect(left + 0.5, 0.5, width - left - 1, plotHeight - 1);
+  ctx.fillStyle = '#9fb1ba';
+  ctx.font = '11px monospace';
+  ctx.fillText('144.256', 4, 11);
+  ctx.fillText('144.000', 4, plotHeight - 2);
+  ctx.fillText(`MHz | ${start}..${validation.throughTickMs} ms | center only; power unknown`, 4, height - 7);
+  ctx.fillStyle = '#5bd3ff';
+  for (const event of validation.observations) {
+    if (event.device === 'trx' && event.kind === 'reg-write') {
+      if (event.reg === 0x38) low = event.newValue;
+      if (event.reg === 0x39) high = event.newValue;
+    }
+    if (event.kind !== 'fixture-output' || event.tickMs < start || low === undefined || high === undefined) continue;
+    const hz = (high * 65536 + low) * 10;
+    if (hz < minHz || hz > maxHz) continue;
+    const x = left + Math.floor((event.tickMs - start) * (width - left - 1) / windowMs);
+    const y = plotHeight - 2 - Math.round((hz - minHz) * (plotHeight - 3) / (maxHz - minHz));
+    ctx.fillRect(x, y, 1, 1);
+  }
+}
+
+function closeFixturePlaybackResources(playback) {
+  if (!playback) return;
+  if (playback.source) {
+    if (playback.started) {
+      try {
+        playback.source.stop();
+      } catch {
+        // Source cleanup is best effort during reset or navigation.
+      }
+    }
+    try {
+      playback.source.disconnect();
+    } catch {
+      // Source cleanup is best effort during reset or navigation.
+    }
+  }
+  try {
+    const closing = playback.context.close();
+    if (closing && typeof closing.catch === 'function') closing.catch(() => {});
+  } catch {
+    // AudioContext cleanup is best effort during reset or navigation.
+  }
+}
+
+function stopFixturePlayback() {
+  const playback = fixturePlayback;
+  fixturePlayback = null;
+  fixtureAudioStatusNode.textContent = '';
+  closeFixturePlaybackResources(playback);
+}
+
+function finishFixturePlayback(playback) {
+  if (fixturePlayback !== playback) return;
+  fixturePlayback = null;
+  fixtureAudioStatusNode.textContent = 'completed captured M17 RX audio';
+  closeFixturePlaybackResources({ ...playback, started: false });
+}
+
+async function playFixtureAudio() {
+  const validation = session?.getValidation({ throughTickMs: scrubbed ? scrubTick : undefined });
+  if (validation?.schemaVersion !== 'uv008.m17-rx-validation.v1' || validation.verdict !== 'pass') return;
+  const blocks = validation.observations.filter(event =>
+    event.kind === 'fixture-output' && event.port === 'speaker-out' && typeof event.pcmHex === 'string');
+  if (!blocks.length) return;
+
+  stopFixturePlayback();
+  let playback = null;
+  try {
+    const AudioContextConstructor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (!AudioContextConstructor) throw new Error('AudioContext is unavailable');
+    const context = new AudioContextConstructor();
+    playback = { context, source: null, started: false };
+    fixturePlayback = playback;
+    const buffer = context.createBuffer(1, blocks.length * 8, 8000);
+    const channel = buffer.getChannelData(0);
+    let index = 0;
+    for (const block of blocks) {
+      const hex = block.pcmHex;
+      for (let i = 0; i + 3 < hex.length; i += 4) {
+        const word = Number.parseInt(hex.slice(i + 2, i + 4) + hex.slice(i, i + 2), 16);
+        channel[index++] = ((word << 16) >> 16) / 32768;
+      }
+    }
+
+    fixtureAudioStatusNode.textContent = 'playing captured M17 RX audio';
+    await context.resume();
+    if (fixturePlayback !== playback) return;
+    const source = context.createBufferSource();
+    playback.source = source;
+    source.buffer = buffer;
+    source.connect(context.destination);
+    source.onended = () => finishFixturePlayback(playback);
+    source.start();
+    playback.started = true;
+  } catch (error) {
+    if (fixturePlayback === playback) {
+      fixturePlayback = null;
+      fixtureAudioStatusNode.textContent = 'fixture audio could not play';
+    }
+    closeFixturePlaybackResources(playback);
+  }
+}
+
 function updateMetricsNode() {
+  renderLiveMicStatus();
+  const validation = session?.getValidation({ throughTickMs: scrubbed ? scrubTick : undefined });
+  const analogRx = validation?.schemaVersion === 'uv008.analog-rx-validation.v1';
+  const m17Rx = validation?.schemaVersion === 'uv008.m17-rx-validation.v1';
+  const m17Tx = validation?.direction === 'tx';
+  metrics.fmValidation = validation?.schemaVersion === 'uv008.fm-tx-validation.v1' ? { verdict: validation.verdict, caseId: validation.caseId, throughTickMs: validation.throughTickMs, firmwareTxActive: validation.firmwareTxActive, outputSamples: validation.outputSamples } : null;
+  metrics.analogRxValidation = analogRx ? { verdict: validation.verdict, caseId: validation.caseId, throughTickMs: validation.throughTickMs, firmwareRxActive: validation.firmwareRxActive, outputSamples: validation.outputSamples } : null;
+  metrics.m17RxValidation = m17Rx ? { verdict: validation.verdict, caseId: validation.caseId, throughTickMs: validation.throughTickMs, firmwareRxActive: validation.firmwareRxActive, outputSamples: validation.outputSamples } : null;
+  metrics.m17TxValidation = m17Tx ? { verdict: validation.verdict, caseId: validation.caseId, throughTickMs: validation.throughTickMs, firmwareTxActive: validation.firmwareTxActive, outputSymbols: validation.outputSymbols } : null;
+  playFixtureAudioButton.disabled = !m17Rx || validation.verdict !== 'pass' || validation.outputSamples === 0;
+  if (m17Tx) {
+    fmValidationStatusNode.textContent = `PTT request: ${(controlStateAtTick(validation.throughTickMs).buttonMask & buttonControlMasks.PTT) ? 'held' : 'released'}. Firmware M17 TX: ${validation.firmwareTxActive ? 'active' : 'inactive'}. Fixture: ${validation.verdict}; ${validation.outputSymbols} symbols through tick ${validation.throughTickMs}${validation.firstMismatch ? ` (${validation.firstMismatch.assertion})` : ''}. Firmware FM TX: not run. FM RX: not run. AM RX: not run. M17 RX: not run.`;
+  } else if (analogRx || m17Rx) {
+    const mode = validation.mode.toUpperCase();
+    const otherRx = validation.mode === 'fm' ? 'AM RX: not run. M17 RX: not run.'
+      : validation.mode === 'am' ? 'FM RX: not run. M17 RX: not run.'
+        : 'FM RX: not run. AM RX: not run.';
+    fmValidationStatusNode.textContent = `${mode} RX route: ${validation.firmwareRxActive ? 'active' : 'inactive'}. Fixture: ${validation.verdict}; ${validation.outputSamples} samples through tick ${validation.throughTickMs}${validation.firstMismatch ? ` (${validation.firstMismatch.assertion})` : ''}. Firmware FM TX: not run. ${otherRx} M17 TX: not run.`;
+  } else {
+    fmValidationStatusNode.textContent = validation
+      ? `PTT request: ${(controlStateAtTick(validation.throughTickMs).buttonMask & buttonControlMasks.PTT) ? 'held' : 'released'}. Firmware FM TX: ${validation.firmwareTxActive ? 'active' : 'inactive'}. Fixture: ${validation.verdict}; ${validation.outputSamples} samples through tick ${validation.throughTickMs}${validation.firstMismatch ? ` (${validation.firstMismatch.assertion})` : ''}. FM RX: not run. AM RX: not run. M17 RX: not run. M17 TX: not run.`
+      : 'Firmware FM TX: not run. FM RX: not run. AM RX: not run. M17 RX: not run. M17 TX: not run.';
+  }
+  renderFmValidationCapture(validation);
+  renderFmValidationFrequency(validation);
   metricsNode.textContent = JSON.stringify(metrics, null, 2);
 }
 
@@ -499,10 +716,184 @@ function updateTimelineBounds() {
   metrics.timelineMaxTick = maximum;
 }
 
+function readTransmitSettingsFromUi() {
+  return {
+    mode: 'modeled',
+    centerHz: Number(txCenterInput.value),
+    bandwidthHz: Number(txBandwidthInput.value),
+    relativePower: Number(txPowerInput.value),
+    audioFixtureId: txAudioFixtureSelect.value || null,
+  };
+}
+
+function transmitEditorConfigValid() {
+  try {
+    validateTxConfig(readTransmitSettingsFromUi());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function updateTransmitEditorState() {
+  const projection = session?.getTransmit?.() ?? null;
+  const busy = replayBusy || projection?.active === true || pttLocalHeld;
+  for (const control of [txCenterInput, txBandwidthInput, txPowerInput, txAudioFixtureSelect]) {
+    control.disabled = busy;
+  }
+  if (busy) txModelStatus.textContent = 'settings locked while TX/replay is active';
+}
+
+function applyTransmitSettings({ quiet = false } = {}) {
+  if (!session) return null;
+  try {
+    const applied = session.setTransmitConfig(readTransmitSettingsFromUi());
+    if (!quiet) {
+      txModelStatus.textContent = `model ${applied.centerHz} Hz / ${applied.bandwidthHz} Hz / ${applied.relativePower}`;
+    }
+    updateTransmitEditorState();
+    return applied;
+  } catch (error) {
+    txModelStatus.textContent = `model settings: ${error.message}`;
+    updateTransmitEditorState();
+    return null;
+  }
+}
+
+function transmitProjectionAt(tick) {
+  if (!session) return null;
+  try {
+    return session.getTransmit({ throughTickMs: Math.max(0, tick ?? 0) });
+  } catch {
+    return null;
+  }
+}
+
+function spectrumColor(level, preview = false) {
+  if (level <= 0) return preview ? 'rgba(40, 80, 92, 0.35)' : '#02070b';
+  if (level >= 80) return preview ? 'rgba(255, 224, 112, 0.72)' : '#ffe070';
+  if (level >= 50) return preview ? 'rgba(255, 157, 82, 0.68)' : '#ff9d52';
+  if (level >= 25) return preview ? 'rgba(91, 211, 255, 0.62)' : '#5bd3ff';
+  return preview ? 'rgba(64, 142, 190, 0.58)' : '#408ebe';
+}
+
+function drawSpectrumRow(context, y, bins, { preview = false, height = 1 } = {}) {
+  const width = txWaterfallCanvas.width / TX_WATERFALL_BIN_COUNT;
+  for (let index = 0; index < TX_WATERFALL_BIN_COUNT; index++) {
+    const level = bins[index] ?? 0;
+    if (!preview && level <= 0) continue;
+    context.fillStyle = spectrumColor(level, preview);
+    context.fillRect(index * width, y, Math.ceil(width), height);
+  }
+}
+
+function renderTxWaterfall(transmit, tick, { preview = false } = {}) {
+  const context = txWaterfallContext;
+  const width = txWaterfallCanvas.width;
+  const height = txWaterfallCanvas.height;
+  context.fillStyle = '#02070b';
+  context.fillRect(0, 0, width, height);
+  context.strokeStyle = '#30414c';
+  context.strokeRect(0.5, 0.5, width - 1, height - 1);
+
+  if (!transmit) {
+    context.fillStyle = '#7f96a3';
+    context.font = '12px system-ui, sans-serif';
+    context.fillText('TX model inactive for this session/scenario', 10, 22);
+    txActiveState.textContent = 'not modeled';
+    return;
+  }
+
+  const rows = transmit.rows.slice(-TX_WATERFALL_ROWS);
+  const firstY = TX_WATERFALL_ROWS - rows.length;
+  rows.forEach((row, index) => {
+    drawSpectrumRow(context, firstY + index, row.bins);
+  });
+
+  context.fillStyle = '#071015';
+  context.fillRect(0, TX_PREVIEW_Y, width, height - TX_PREVIEW_Y);
+  context.strokeStyle = '#536774';
+  context.beginPath();
+  context.moveTo(0, TX_PREVIEW_Y + 0.5);
+  context.lineTo(width, TX_PREVIEW_Y + 0.5);
+  context.stroke();
+
+  const latestRow = rows.at(-1);
+  if (preview && transmit.active && latestRow) {
+    context.save();
+    context.setLineDash([4, 3]);
+    drawSpectrumRow(context, TX_PREVIEW_Y + 3, latestRow.bins, { preview: true, height: 9 });
+    context.restore();
+    txActiveState.textContent = 'active preview (not committed)';
+  } else {
+    txActiveState.textContent = transmit.active ? 'active' : 'inactive';
+  }
+
+  context.fillStyle = '#9fb1ba';
+  context.font = '11px system-ui, sans-serif';
+  context.fillText(`t=${tick ?? 0} rows=${rows.length} relative scale, demo band 144.000–144.256 MHz`, 8, height - 4);
+}
+
+function renderTxAudioLane(transmit, tick) {
+  const context = txAudioContext;
+  const width = txAudioCanvas.width;
+  const height = txAudioCanvas.height;
+  const targetTick = Math.max(0, tick ?? 0);
+  const windowStart = Math.max(0, targetTick - TX_AUDIO_WINDOW_MS);
+  context.fillStyle = '#02070b';
+  context.fillRect(0, 0, width, height);
+  context.strokeStyle = '#30414c';
+  context.strokeRect(0.5, 0.5, width - 1, height - 1);
+  context.fillStyle = '#7f96a3';
+  context.font = '10px system-ui, sans-serif';
+  context.fillText('fixture', 4, 34);
+
+  function xForTick(tickMs) {
+    return ((tickMs - windowStart) / TX_AUDIO_WINDOW_MS) * width;
+  }
+  function drawBlock(block, y, color) {
+    if (!Number.isInteger(block.tickMs) || block.tickMs < windowStart || block.tickMs > targetTick) return;
+    const x = xForTick(block.tickMs);
+    const peak = Math.max(1, block.peakAbs ?? 1);
+    const barHeight = Math.max(2, Math.min(14, (peak / 32768) * 14));
+    context.fillStyle = color;
+    context.fillRect(x, y + 14 - barHeight, 4, barHeight);
+  }
+
+  for (const block of transmit?.audio?.blocks ?? []) {
+    drawBlock(block, 24, '#5bd3ff');
+  }
+  context.fillStyle = '#9fb1ba';
+  context.fillText(`engine ticks ${windowStart}..${targetTick} ms`, width - 150, height - 5);
+}
+
+function updateTransmitMetrics(transmit) {
+  metrics.txModeled = transmit !== null;
+  metrics.txActive = transmit?.active === true;
+  metrics.txRows = transmit?.rows?.length ?? 0;
+  metrics.txTransitions = transmit?.transitions?.length ?? 0;
+  metrics.txCenterHz = transmit?.config?.centerHz ?? null;
+  metrics.txBandwidthHz = transmit?.config?.bandwidthHz ?? null;
+  metrics.txRelativePower = transmit?.config?.relativePower ?? null;
+  metrics.txAudioFixtureId = transmit?.config?.audioFixtureId ?? null;
+  metrics.txAudioBlocks = transmit?.audio?.blockCount ?? 0;
+  metrics.txAudioSamples = transmit?.audio?.sampleCount ?? 0;
+  metrics.micState = microphoneState;
+}
+
+function renderTransmitState(tick, { preview = false } = {}) {
+  const transmit = transmitProjectionAt(tick);
+  renderTxWaterfall(transmit, tick, { preview });
+  renderTxAudioLane(transmit, tick);
+  updateTransmitMetrics(transmit);
+  updateTransmitEditorState();
+}
+
 function renderLiveState() {
   if (!session) return;
   updateRegisterTable(session.getRegisters().registers);
   applyControlState(session.getControlState());
+  renderTransmitState(maxObservedTick ?? 0, { preview: true });
   metrics.displayTickMs = maxObservedTick;
   metrics.scrubbed = false;
   metrics.scrubbing = false;
@@ -520,6 +911,7 @@ function renderScrubbedState(tick) {
     paintBlackFrame();
   }
   applyControlState(controlStateAtTick(tick));
+  renderTransmitState(tick, { preview: false });
   metrics.displayTickMs = tick;
   metrics.scrubbed = true;
   metrics.scrubbing = true;
@@ -577,7 +969,96 @@ function observeFrame(event) {
   scheduleUiRefresh();
 }
 
+function clearLiveAudioActivity() { txMeter.value = 0; }
+
+function isMicCaptureAdmitted() {
+  return powerOn && !replayBusy && pttLocalHeld && microphoneState === 'enabled';
+}
+
+function readTxSensitivity() {
+  const value = Number(txSensitivityInput?.value);
+  return Number.isFinite(value) ? Math.max(1, Math.min(100, Math.trunc(value))) : 50;
+}
+
+function scaledMicrophonePeak(samples) {
+  const gain = readTxSensitivity() / 100;
+  let peak = 0;
+  for (const sample of samples) {
+    peak = Math.max(peak, Math.min(32768, Math.round(Math.abs(sample) * gain)));
+  }
+  return peak;
+}
+
+function renderLiveMicStatus() {
+  if (!bootedLiveFmMic || !powerOn) {
+    liveMicStatus.textContent = 'preview only';
+    return;
+  }
+  const port = adapter?.getMicPortState?.();
+  const status = !port?.ready ? 'board mic-in pending'
+    : port.active ? 'firmware FM route open' : 'firmware FM route closed';
+  if (liveMicStatus.textContent !== status) liveMicStatus.textContent = status;
+}
+
+function trackLiveMicStatus(enabled) {
+  if (liveMicStatusTimer !== null) clearInterval(liveMicStatusTimer);
+  liveMicStatusTimer = enabled ? setInterval(renderLiveMicStatus, 100) : null;
+  renderLiveMicStatus();
+}
+
+function handleMicBlock(samples) {
+  if (!isMicCaptureAdmitted()) return;
+  txMeter.value = scaledMicrophonePeak(samples);
+  if (bootedLiveFmMic) adapter?.pushMicBlock?.(samples);
+}
+
+function updateMicButtons() {
+  micEnableButton.disabled = replayBusy || microphoneState === 'enabled' || microphoneState === 'requesting' || microphoneState === 'unsupported';
+  micDisableButton.disabled = microphoneState !== 'enabled' && microphoneState !== 'requesting';
+  micStateOutput.textContent = microphoneState;
+  metrics.micState = microphoneState;
+}
+
+function createMicrophoneAdapter() {
+  microphoneInput = createTxMicrophoneInput({
+    isCaptureAdmitted: isMicCaptureAdmitted,
+    onBlock: handleMicBlock,
+    onStateChange(state) {
+      microphoneState = state.state;
+      if (microphoneState !== 'enabled') {
+        adapter?.setMicGate?.(false);
+        txMeter.value = 0;
+      } else if (bootedLiveFmMic && isMicCaptureAdmitted()) {
+        adapter?.setMicGate?.(true);
+      }
+      updateMicButtons();
+      updateMetricsNode();
+    },
+  });
+}
+
+async function disableMicrophone(reason = 'disabled') {
+  adapter?.setMicGate?.(false);
+  if (!microphoneInput) return;
+  try {
+    if (!await microphoneInput.disable(reason)) return;
+  } catch {
+    // Disable/reset paths must fail closed even when browser cleanup fails.
+  }
+  txMeter.value = 0;
+  microphoneState = microphoneInput.getState().state;
+  updateMicButtons();
+}
+
+function cutOffLocalTransmitAudio() {
+  adapter?.setMicGate?.(false);
+  microphoneInput?.setCaptureGate(false);
+  microphoneInput?.resetCapturePipeline();
+  txMeter.value = 0;
+}
+
 function resetObservationCapture({ keepReplayStop = false } = {}) {
+  stopFixturePlayback();
   metrics.inputEvents = 0;
   metrics.registerEvents = 0;
   metrics.frameEvents = 0;
@@ -596,6 +1077,7 @@ function resetObservationCapture({ keepReplayStop = false } = {}) {
   scrubTick = null;
   scrubRenderDirty = false;
   if (!keepReplayStop) replayStopTick = null;
+  clearLiveAudioActivity();
   paintBlackFrame();
   applyControlState(zeroControlState());
   if (session) updateRegisterTable(session.getRegisters(0).registers, 0);
@@ -613,6 +1095,9 @@ function updateActionStates() {
   resetButton.disabled = replayBusy || !sessionHasImage;
   stopButton.disabled = replayBusy || !powerOn;
   replayScenarioButton.disabled = replayBusy;
+  liveFmMicCheckbox.disabled = replayBusy || engineKind() !== 'wasm';
+  updateMicButtons();
+  updateTransmitEditorState();
 }
 
 function wireAdapterObservationUi(rawAdapter) {
@@ -628,6 +1113,9 @@ function wireAdapterObservationUi(rawAdapter) {
     metrics.errorCount += 1;
     metrics.lastError = typeof message === 'string' ? message : String(message);
     statusNode.textContent = `error: ${metrics.lastError}`;
+    void disableMicrophone('engine-error');
+    bootedLiveFmMic = false;
+    trackLiveMicStatus(false);
     scheduleUiRefresh();
   });
   rawAdapter.onExit(payload => {
@@ -638,6 +1126,9 @@ function wireAdapterObservationUi(rawAdapter) {
       resetObservationCapture({ keepReplayStop: true });
     } else {
       powerOn = false;
+      bootedLiveFmMic = false;
+      trackLiveMicStatus(false);
+      void disableMicrophone('engine-exit');
       updateActionStates();
     }
     scheduleUiRefresh();
@@ -653,6 +1144,9 @@ function createSession(kind) {
 }
 
 function replaceSession(kind = engineKind()) {
+  stopFixturePlayback();
+  bootedLiveFmMic = false;
+  trackLiveMicStatus(false);
   if (session) {
     try {
       session.destroy();
@@ -661,6 +1155,7 @@ function replaceSession(kind = engineKind()) {
     }
   }
   session = createSession(kind);
+  applyTransmitSettings({ quiet: true });
   powerOn = false;
   sessionHasImage = false;
   sessionFirmwareFile = null;
@@ -721,14 +1216,21 @@ async function bootFromReset() {
   }
   bootButton.disabled = true;
   try {
+    await disableMicrophone('reboot');
     resetObservationCapture();
-    const bootResult = session.boot(bytes);
+    bootedLiveFmMic = engineKind() === 'wasm' && liveFmMicCheckbox.checked;
+    const bootResult = session.boot(bytes, bootedLiveFmMic
+      ? { liveFmMic: true, icountShift: 4, paced: true }
+      : {});
     if (bootResult && typeof bootResult.then === 'function') await bootResult;
     powerOn = true;
+    trackLiveMicStatus(bootedLiveFmMic);
     sessionHasImage = true;
     sessionFirmwareFile = imageInput.files?.[0] ?? null;
     statusNode.textContent = 'boot requested';
   } catch (error) {
+    bootedLiveFmMic = false;
+    trackLiveMicStatus(false);
     statusNode.textContent = `error: ${error.message}`;
   } finally {
     updateActionStates();
@@ -737,6 +1239,9 @@ async function bootFromReset() {
 
 function resetPower() {
   if (!session || !sessionHasImage) return;
+  void disableMicrophone('reset');
+  pttLocalHeld = false;
+  cutOffLocalTransmitAudio();
   resetObservationCapture();
   session.reset();
   powerOn = true;
@@ -745,6 +1250,9 @@ function resetPower() {
 }
 
 function stopPower() {
+  void disableMicrophone('power-off');
+  pttLocalHeld = false;
+  cutOffLocalTransmitAudio();
   const kind = engineKind();
   replaceSession(kind);
   powerOn = false;
@@ -772,14 +1280,35 @@ function press(control) {
   if (activePhysicalControls.has(control.id)) return;
   activePhysicalControls.add(control.id);
   const name = control.dataset.control;
+  if (name === 'PTT') {
+    pttLocalHeld = true;
+    pttBurstSerial = (pttBurstSerial + 1) >>> 0;
+    if (pttBurstSerial === 0) pttBurstSerial = 1;
+    microphoneInput?.setCaptureGate(true, pttBurstSerial);
+    if (bootedLiveFmMic && isMicCaptureAdmitted()) adapter?.setMicGate?.(true);
+  }
   if (name) setLiveControl(name, true);
+  updateTransmitEditorState();
 }
 
 function release(control) {
   if (!activePhysicalControls.has(control.id)) return;
   activePhysicalControls.delete(control.id);
   const name = control.dataset.control;
+  if (name === 'PTT') {
+    // Audio admission is local and fails closed immediately; the TX timeline
+    // itself still waits for the normalized engine echo.
+    pttLocalHeld = false;
+    cutOffLocalTransmitAudio();
+  }
   if (name) setLiveControl(name, false);
+  updateTransmitEditorState();
+}
+
+function releaseAllPhysicalControls() {
+  for (const control of document.querySelectorAll('[data-matrix], [data-button]')) {
+    release(control);
+  }
 }
 
 for (const control of document.querySelectorAll('[data-matrix], [data-button]')) {
@@ -796,15 +1325,34 @@ for (const control of document.querySelectorAll('[data-matrix], [data-button]'))
     event.preventDefault();
     press(control);
   });
-  for (const name of ['pointerup', 'mouseup', 'pointerleave', 'pointercancel']) {
+  for (const name of ['pointerup', 'mouseup', 'pointerleave', 'pointercancel', 'lostpointercapture']) {
     control.addEventListener(name, () => release(control));
   }
 }
+window.addEventListener('blur', releaseAllPhysicalControls);
 
 rotaryCcwButton.addEventListener('click', () => setLiveControl('ROTARY_CCW', 1));
 rotaryCwButton.addEventListener('click', () => setLiveControl('ROTARY_CW', 1));
 volumeSlider.addEventListener('input', () => {
   setLiveControl('VOLUME', Number(volumeSlider.value));
+});
+
+for (const control of [txCenterInput, txBandwidthInput, txPowerInput, txAudioFixtureSelect]) {
+  control.addEventListener('input', () => applyTransmitSettings());
+  control.addEventListener('change', () => applyTransmitSettings());
+}
+
+micEnableButton.addEventListener('click', async () => {
+  if (replayBusy) return;
+  try {
+    await microphoneInput?.enable();
+  } catch (error) {
+    statusNode.textContent = `mic error: ${error.message}`;
+  }
+  updateMicButtons();
+});
+micDisableButton.addEventListener('click', () => {
+  void disableMicrophone('disabled');
 });
 
 function describeScenario(loaded) {
@@ -839,13 +1387,31 @@ scenarioFileInput.addEventListener('change', () => {
 
 loadDemoScenarioButton.addEventListener('click', async () => {
   try {
-    const response = await fetch('./runtime/m04/menu-ok-scenario.json');
+    const response = await fetch('./runtime/m04/tx-ptt-scenario.json');
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    setLoadedScenario(normalizeScenario(await response.json()), 'loaded M04 demo scenario');
+    setLoadedScenario(normalizeScenario(await response.json()), 'loaded M05 TX demo scenario');
   } catch (error) {
     scenarioStatusNode.textContent = `scenario error: ${error.message}`;
   }
 });
+
+for (const [buttonId, fixtureName, label] of [
+  ['load-fm-tx-fixture', 'fm-tx-tone', 'FM TX'],
+  ['load-fm-rx-fixture', 'fm-rx-tone', 'FM RX'],
+  ['load-am-rx-fixture', 'am-rx-tone', 'AM RX'],
+  ['load-m17-rx-fixture', 'm17-rx-tone', 'M17 RX'],
+  ['load-m17-tx-fixture', 'm17-tx-tone', 'M17 TX'],
+]) {
+  document.querySelector(`#${buttonId}`).addEventListener('click', async () => {
+    try {
+      const response = await fetch(`./runtime/m04/${fixtureName}.json`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setLoadedScenario(normalizeScenario(await response.json()), `loaded firmware ${label} fixture`);
+    } catch (error) {
+      scenarioStatusNode.textContent = `scenario error: ${error.message}`;
+    }
+  });
+}
 
 saveScenarioButton.addEventListener('click', () => {
   if (!session) return;
@@ -902,7 +1468,15 @@ replayScenarioButton.addEventListener('click', async () => {
   replayBusy = true;
   updateActionStates();
   try {
-    await ensureSessionPrimedWithSelectedImage();
+    const validationReplay = scenario.schemaVersion === FM_TX_SCENARIO_VERSION;
+    const imageBytes = validationReplay ? await readSelectedFirmware() : undefined;
+    if (validationReplay && !imageBytes) throw new Error('select a firmware image first');
+    if (!validationReplay) await ensureSessionPrimedWithSelectedImage();
+    await disableMicrophone('replay');
+    bootedLiveFmMic = false;
+    trackLiveMicStatus(false);
+    pttLocalHeld = false;
+    cutOffLocalTransmitAudio();
     resetObservationCapture();
     replayStopTick = scenario.stopTickMs;
     powerOn = true;
@@ -915,10 +1489,16 @@ replayScenarioButton.addEventListener('click', async () => {
     const result = await session.replayScenario(scenario, {
       speed: replaySpeedSelect.value,
       icountShift: REPLAY_ICOUNT_SHIFT,
-      timeoutMs: REPLAY_TIMEOUT_MS,
+      timeoutMs: validationReplay ? FIRMWARE_REPLAY_TIMEOUT_MS : REPLAY_TIMEOUT_MS,
+      ...(validationReplay ? { imageBytes } : {}),
     });
-    metrics.replayState = 'complete';
     metrics.replayReason = result.reason;
+    if (result.reason !== 'exit' || result.exit?.code !== 0) {
+      metrics.replayState = 'error';
+      statusNode.textContent = `replay incomplete: ${result.reason}; ${result.events.length} event(s)`;
+      return;
+    }
+    metrics.replayState = 'complete';
     statusNode.textContent = `replay complete: ${result.reason}; ${result.events.length} event(s)`;
     scenarioStatusNode.textContent = `replayed ${describeScenario(scenario)}`;
   } catch (error) {
@@ -968,6 +1548,7 @@ timelineLiveButton.addEventListener('click', () => {
 });
 
 engineSelect.addEventListener('change', () => {
+  void disableMicrophone('engine-change');
   replaceSession();
   statusNode.textContent = `engine: ${engineKind()}`;
 });
@@ -983,8 +1564,21 @@ imageInput.addEventListener('change', () => {
   cachedFirmwareBytes = null;
 });
 
+playFixtureAudioButton.addEventListener('click', () => {
+  void playFixtureAudio();
+});
+
+window.addEventListener('pagehide', () => {
+  trackLiveMicStatus(false);
+  stopFixturePlayback();
+  releaseAllPhysicalControls();
+  void disableMicrophone('pagehide');
+});
+
+createMicrophoneAdapter();
 buildRegisterRows();
 paintBlackFrame();
+renderTransmitState(0, { preview: false });
 applyControlState(zeroControlState());
 updateTimelineBounds();
 syncCountMetrics();

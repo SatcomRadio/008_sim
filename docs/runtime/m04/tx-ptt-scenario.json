@@ -1,0 +1,50 @@
+{
+  "schemaVersion": "uv008.scenario.v2",
+  "name": "m05-tx-ptt-waterfall",
+  "initialState": {
+    "mode": "reset"
+  },
+  "seed": 0,
+  "stopTickMs": 4500,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "tx": {
+    "mode": "modeled",
+    "centerHz": 144100000,
+    "bandwidthHz": 12000,
+    "relativePower": 75,
+    "audioFixtureId": "m05-square-v1"
+  },
+  "notes": [
+    "The MENU_OK pulse at 3000..3120 is copied from the verified M04 fixture without the rotary pair or the second MENU_OK pulse; it dismisses the startup notice and reaches the idle VFO screen before transmit.",
+    "PTT is pressed at 4000 and released at 4300. The stop at 4500 provides a post-release negative window.",
+    "The TX parameters are explicit simulator model settings in the limited 144000000..144256000 Hz demonstration band. They are not firmware tuning values, calibrated power, dBm, or real RF."
+  ],
+  "inputs": [
+    {
+      "tickMs": 3000,
+      "seq": 0,
+      "control": "MENU_OK",
+      "pressed": true
+    },
+    {
+      "tickMs": 3120,
+      "seq": 1,
+      "control": "MENU_OK",
+      "pressed": false
+    },
+    {
+      "tickMs": 4000,
+      "seq": 2,
+      "control": "PTT",
+      "pressed": true
+    },
+    {
+      "tickMs": 4300,
+      "seq": 3,
+      "control": "PTT",
+      "pressed": false
+    }
+  ]
+}

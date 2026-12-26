@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "uv008.scenario.v3",
+  "name": "m05-firmware-fm-tx-tone",
+  "initialState": { "mode": "reset" },
+  "seed": 0,
+  "stopTickMs": 4500,
+  "firmwareRef": {
+    "expectedSha256": "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e"
+  },
+  "validation": {
+    "profile": "uv008-v9.6-control-v1",
+    "caseId": "tone"
+  },
+  "inputs": [
+    { "tickMs": 3000, "seq": 0, "control": "MENU_OK", "pressed": true },
+    { "tickMs": 3120, "seq": 1, "control": "MENU_OK", "pressed": false },
+    { "tickMs": 4000, "seq": 2, "control": "PTT", "pressed": true },
+    { "tickMs": 4300, "seq": 3, "control": "PTT", "pressed": false }
+  ]
+}

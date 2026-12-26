@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>UV008 M02 simulator</title>
+  <title>UV008 M05 simulator</title>
   <style>
     body { font-family: system-ui, sans-serif; margin: 1.4rem; background: #101418; color: #e8eef2; }
     button, input, select { font: inherit; margin: 0.2rem; }
@@ -37,10 +37,12 @@
     .timeline-event.frame { border-left-color: #77dd77; }
     .note { color: #b9c8cf; max-width: 66rem; }
     .small { color: #9fb1ba; font-size: 0.8rem; }
+    #tx-waterfall, #tx-audio-lane, #fm-validation-capture, #fm-validation-frequency { border: 1px solid #30414c; background: #02070b; margin: 0.45rem 0; max-width: 100%; }
+    #tx-meter { width: 10rem; height: 0.8rem; }
   </style>
 </head>
 <body>
-  <h1>OpenDMR UV008 M02</h1>
+  <h1>OpenDMR UV008 M05</h1>
   <p>Select the firmware image locally. No firmware file is bundled with or uploaded by this page.</p>
   <input id="image" type="file" accept=".bin,application/octet-stream">
   <label>Engine <select id="engine">
@@ -95,11 +97,45 @@
     <p class="note">Physical-vs-virtual mapping: the 18-key UV008 matrix, PTT, SK1, SK2, TOP, rotary CW/CCW, and volume are covered by the simulator input model. Rotary and volume are exercisable simulator controls with exact input/register transitions, but on this UV008 firmware they produce no firmware-visible display response: the firmware never software-reads the rotary encoder pins, and volume is an analog potentiometer path. The power knob is mechanical; Boot/Stop serve as power in this UI.</p>
   </section>
 
+
+  <section aria-labelledby="tx-heading">
+    <h2 id="tx-heading">Legacy PTT preview</h2>
+    <p class="note"><strong>Preview only; not a firmware result.</strong> The waterfall maps explicit simulator settings onto a limited 144.000–144.256 MHz demo band. Levels are relative 1–100 values, not dBm or calibrated power; no real RF is emitted and no firmware TX tuning is claimed.</p>
+    <div class="panel-row">
+      <label>center Hz <input id="tx-center" type="number" min="144000000" max="144256000" step="1" value="144100000"></label>
+      <label>bandwidth Hz <input id="tx-bandwidth" type="number" min="1000" max="256000" step="1" value="12000"></label>
+      <label>relative power <input id="tx-power" type="number" min="1" max="100" step="1" value="75"></label>
+      <label>fixture audio <select id="tx-audio-fixture">
+        <option value="m05-square-v1" selected>m05-square-v1</option>
+        <option value="">none</option>
+      </select></label>
+      <output id="tx-model-status">model idle</output>
+    </div>
+    <div class="panel-row">
+      <label><input id="live-fm-mic" type="checkbox"> Boot with live FM microphone port (Wasm)</label>
+      <button id="mic-enable" type="button">Enable mic</button>
+      <button id="mic-disable" type="button" disabled>Disable mic</button>
+      <span>mic <output id="mic-state">disabled</output></span>
+      <output id="live-mic-status" aria-live="polite">preview only</output>
+      <label>sensitivity % <input id="tx-sensitivity" type="number" min="1" max="100" step="1" value="50"></label>
+      <label>local TX input <meter id="tx-meter" min="0" max="32768" value="0"></meter></label>
+      <span>Preview <output id="tx-active-state">inactive</output></span>
+    </div>
+    <canvas id="tx-waterfall" width="512" height="160" aria-label="modeled transmit waterfall"></canvas>
+    <canvas id="tx-audio-lane" width="512" height="56" aria-label="transmit audio activity lane"></canvas>
+    <p class="small">The legacy preview is not firmware evidence. To send microphone audio to the simulated radio, select Wasm, check the live FM option before Boot, and enable the microphone separately. This uses a synthetic calibration seed and the firmware's FM route for the pinned UV008 v9.6 image. Live audio stays in volatile browser memory and is not played, logged, or exported.</p>
+  </section>
+
   <section aria-labelledby="scenario-heading">
     <h2 id="scenario-heading">Scenario &amp; replay</h2>
     <div class="panel-row">
-      <input id="scenario-file" type="file" accept=".json,application/json">
-      <button id="load-demo-scenario" type="button">Load M04 demo scenario</button>
+      <input id="scenario-file" type="file" accept=".json,application/json" title="Load a UV008 scenario JSON file">
+      <button id="load-demo-scenario" type="button">Load legacy PTT preview</button>
+      <button id="load-fm-tx-fixture" type="button">Load firmware FM TX fixture</button>
+      <button id="load-fm-rx-fixture" type="button">Load firmware FM RX fixture</button>
+      <button id="load-am-rx-fixture" type="button">Load firmware AM RX fixture</button>
+      <button id="load-m17-rx-fixture" type="button">Load firmware M17 RX fixture</button>
+      <button id="load-m17-tx-fixture" type="button">Load firmware M17 TX fixture</button>
       <button id="save-scenario" type="button">Save recorded scenario</button>
       <label>Speed <select id="replay-speed">
         <option value="normal">Normal 1x</option>
@@ -108,6 +144,11 @@
       <button id="replay-scenario" type="button">Replay Scenario</button>
     </div>
     <p id="scenario-status" class="small">no scenario loaded</p>
+    <p id="fm-validation-status" class="small" aria-live="polite">Firmware FM TX: not run. FM RX: not run. AM RX: not run. M17 RX: not run. M17 TX: not run.</p>
+    <button id="play-fixture-audio" type="button" disabled>Play captured M17 RX audio</button>
+    <output id="fixture-audio-status" aria-live="polite"></output>
+    <canvas id="fm-validation-capture" width="512" height="56" aria-label="Firmware radio fixture capture by virtual tick" hidden></canvas>
+    <canvas id="fm-validation-frequency" width="512" height="140" aria-label="Firmware FM transmit frequency by virtual tick; power unknown" hidden></canvas>
   </section>
 
   <section aria-labelledby="registers-heading">

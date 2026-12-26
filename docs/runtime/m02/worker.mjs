@@ -1,3 +1,5 @@
+import { makeBoardBootFixture, makeFmTxBootFixture, parseFmTxBoardLine } from '../m04/fm-tx-validation.mjs';
+
 let module = null;
 let booted = false;
 let exited = false;
@@ -79,6 +81,10 @@ async function boot(options) {
   booted = true;
   const image = options?.image ?? options;
   try {
+    const fixture = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase);
+    const liveMic = options.liveFmMic === true && options.fmTxCase === undefined && options.schedule === undefined;
+    const memory = liveMic ? new WebAssembly.Memory({ initial: 32768, maximum: 32768, shared: true }) : null;
+    const liveFlash = liveMic ? makeFmTxBootFixture('tone').flash : null;
     const args = ['-M', 'uv008-m02', '-accel', 'tcg,thread=single', '-nodefaults',
       '-display', 'none', '-monitor', 'none', '-serial', 'none'];
     if (typeof options?.icountShift === 'number' && Number.isFinite(options.icountShift)) {
@@ -90,6 +96,7 @@ async function boot(options) {
     const { default: create } = await import(engineUrl.href);
     module = await create({
       arguments: args,
+      ...(memory ? { wasmMemory: memory } : {}),
       preRun: [instance => {
         instance.FS.writeFile('/uv008.bin', image);
         instance.FS.writeFile('/uv008-input', inputFileText());
@@ -99,8 +106,35 @@ async function boot(options) {
         if (typeof options?.stopTickMs === 'number' && Number.isFinite(options.stopTickMs)) {
           instance.FS.writeFile('/uv008-stop-tick', `${Math.trunc(options.stopTickMs)}\n`);
         }
+        if (liveMic) {
+          instance.FS.writeFile('/uv008-fm-profile-v1', '1');
+          instance.FS.writeFile('/uv008-live-mic-v1', '1');
+          instance.FS.writeFile('/uv008-flash-seed', liveFlash);
+        }
+        if (fixture) {
+          instance.FS.writeFile('/uv008-fm-profile-v1', '1');
+          if (fixture.mic) instance.FS.writeFile('/uv008-mic-fixture', fixture.mic);
+          if (fixture.analog) instance.FS.writeFile('/uv008-analog-fixture', fixture.analog);
+          if (fixture.m17Rx) instance.FS.writeFile('/uv008-m17-rx', fixture.m17Rx);
+          if (fixture.m17Tx) instance.FS.writeFile('/uv008-m17-tx', '1');
+          if (fixture.flash) instance.FS.writeFile('/uv008-flash-seed', fixture.flash);
+        }
       }],
       print(line) {
+        const liveMicReady = /^UV008_LIVE_MIC (\d+)$/.exec(line);
+        if (liveMicReady) {
+          const offset = Number(liveMicReady[1]);
+          if (memory && Number.isSafeInteger(offset) && offset >= 0 && offset % 4 === 0 &&
+              offset + 192 <= memory.buffer.byteLength) {
+            postMessage({ type: 'live-mic-ready', buffer: memory.buffer, offset });
+          }
+          return;
+        }
+        if (line.startsWith('UV008_BOARD ')) {
+          const board = parseFmTxBoardLine(line);
+          if (board) postMessage({ type: 'board', board });
+          return;
+        }
         const parts = line.split(/\s+/);
         if (parts[0] === 'UV008_INPUT') {
           handleInputLine(parts);
