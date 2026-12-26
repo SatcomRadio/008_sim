@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 
 STATIC_ASSETS = {
     '/docs/', '/docs/index.html', '/docs/m01.html', '/docs/m02.html',
+    '/docs/uv008-ui.css',
     '/docs/m02.mjs', '/docs/app.mjs', '/docs/mic-input.mjs', '/docs/mic-worklet.js',
     '/docs/coi-serviceworker.js', '/docs/NOTICE.md',
 }

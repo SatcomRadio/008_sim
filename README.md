@@ -107,7 +107,11 @@ Repeating with `build/m01/variant.bin` gives `0x00000035` with the same PC and s
 
 ## M02 UV008 simulator
 
-Open `docs/index.html` through either hosting mode. Select the firmware image locally; no firmware file is bundled with or uploaded by the page. The UI models the 18-key UV008 matrix plus PTT, SK1, SK2, and TOP side buttons. M04 adds the synthesized rotary/volume control surface in the engine and session interfaces described below.
+Open `docs/index.html` through either hosting mode. Choose a local firmware image, select the engine, then use **Boot** and **Stop** as power controls. No firmware is bundled. Wasm keeps the image in the browser; Native sends it to the local loopback bridge.
+
+The operator panel and replay workbench share one timeline. They stack below 840 CSS pixels. Hold any of the 18 matrix keys, PTT, SK1, SK2 or TOP with a pointer or focus it and hold Space or Enter. Releasing the key or losing focus ends the hold. Click-only assistive activation cannot sustain PTT; use keyboard pass-through. A PTT request does not establish firmware TX. Rotary steps and volume use ordinary buttons and a slider.
+
+Use **Timeline** to select an event or scrub to a tick, and **Live** to return to the latest observations. The LCD reports frame hash and time, not a transcription of firmware pixels. **Firmware capture** shows validation results; **Legacy PTT preview** contains the separate modeled waterfall and audio lane. **Diagnostics** expands the raw metrics.
 
 In static mode the Wasm engine runs entirely in the browser. In local development mode with a native M02 executable, the Native QEMU engine streams frames and accepts input through the loopback API. Resetting either engine boots the last locally selected image again.
 

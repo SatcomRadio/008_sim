@@ -18,6 +18,11 @@ const bootButton = document.querySelector('#boot');
 const resetButton = document.querySelector('#reset');
 const stopButton = document.querySelector('#stop');
 const statusNode = document.querySelector('#status');
+const engineState = document.querySelector('#engine-state');
+const powerState = document.querySelector('#power-state');
+const viewState = document.querySelector('#view-state');
+const frameInfo = document.querySelector('#frame-info');
+const previewInfo = document.querySelector('#preview-info');
 const metricsNode = document.querySelector('#metrics');
 const canvas = document.querySelector('#lcd');
 const context = canvas.getContext('2d', { alpha: false });
@@ -182,7 +187,7 @@ let rawFirstFrameHashes = [];
 const pendingTimelineEvents = [];
 const registerRows = new Map();
 const gpio1TimelineSampleTicks = new Map();
-const activePhysicalControls = new Set();
+const activePhysicalControls = new Map();
 let pttLocalHeld = false;
 let pttBurstSerial = 0;
 let microphoneState = 'disabled';
@@ -264,6 +269,7 @@ function renderFmValidationFrequency(validation) {
   ctx.fillText('144.000', 4, plotHeight - 2);
   ctx.fillText(`MHz | ${start}..${validation.throughTickMs} ms | center only; power unknown`, 4, height - 7);
   ctx.fillStyle = '#5bd3ff';
+  let centerHz;
   for (const event of validation.observations) {
     if (event.device === 'trx' && event.kind === 'reg-write') {
       if (event.reg === 0x38) low = event.newValue;
@@ -271,11 +277,15 @@ function renderFmValidationFrequency(validation) {
     }
     if (event.kind !== 'fixture-output' || event.tickMs < start || low === undefined || high === undefined) continue;
     const hz = (high * 65536 + low) * 10;
+    centerHz = hz;
     if (hz < minHz || hz > maxHz) continue;
     const x = left + Math.floor((event.tickMs - start) * (width - left - 1) / windowMs);
     const y = plotHeight - 2 - Math.round((hz - minHz) * (plotHeight - 3) / (maxHz - minHz));
     ctx.fillRect(x, y, 1, 1);
   }
+  setText(document.querySelector('#frequency-info'), centerHz === undefined
+    ? 'No center observed in this window.'
+    : `Last observed center: ${centerHz} Hz through ${validation.throughTickMs} ms.`);
 }
 
 function closeFixturePlaybackResources(playback) {
@@ -361,7 +371,22 @@ async function playFixtureAudio() {
   }
 }
 
+function setText(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function updateSessionIndicators() {
+  setText(engineState, engineKind() === 'native' ? 'Native QEMU' : 'Wasm');
+  setText(powerState, powerOn ? 'Power on' : 'Power off');
+  powerState.classList.toggle('on', powerOn);
+  setText(viewState, scrubbed ? 'Scrubbing' : 'Live');
+  viewState.classList.toggle('paused', scrubbed);
+}
+
 function updateMetricsNode() {
+  updateSessionIndicators();
+  setText(frameInfo, metrics.displayedFrameTickMs === null ? '160 × 128 · No frame'
+    : `Frame ${metrics.displayedFrameHash} · ${metrics.displayedFrameTickMs} ms`);
   renderLiveMicStatus();
   const validation = session?.getValidation({ throughTickMs: scrubbed ? scrubTick : undefined });
   const analogRx = validation?.schemaVersion === 'uv008.analog-rx-validation.v1';
@@ -591,7 +616,6 @@ function applyControlState(state) {
       pressed = (state.buttonMask & buttonControlMasks[name]) !== 0;
     }
     control.classList.toggle('active', pressed);
-    control.setAttribute('aria-pressed', pressed ? 'true' : 'false');
   }
   rotaryPosition.textContent = String(state.rotarySteps);
   volumeSlider.value = String(state.volume);
@@ -741,7 +765,8 @@ function updateTransmitEditorState() {
   for (const control of [txCenterInput, txBandwidthInput, txPowerInput, txAudioFixtureSelect]) {
     control.disabled = busy;
   }
-  if (busy) txModelStatus.textContent = 'settings locked while TX/replay is active';
+  if (busy) setText(txModelStatus, 'settings locked while TX/replay is active');
+  else if (txModelStatus.textContent.startsWith('settings locked')) setText(txModelStatus, 'settings editable');
 }
 
 function applyTransmitSettings({ quiet = false } = {}) {
@@ -886,6 +911,9 @@ function renderTransmitState(tick, { preview = false } = {}) {
   renderTxWaterfall(transmit, tick, { preview });
   renderTxAudioLane(transmit, tick);
   updateTransmitMetrics(transmit);
+  setText(previewInfo, transmit
+    ? `${tick} ms: ${txActiveState.textContent}, ${metrics.txCenterHz} Hz center, ${metrics.txBandwidthHz} Hz bandwidth, relative power ${metrics.txRelativePower}. ${metrics.txRows} rows, ${metrics.txAudioBlocks} audio blocks (${metrics.txAudioSamples} samples).`
+    : `${tick} ms: no modeled transmission or audio.`);
   updateTransmitEditorState();
 }
 
@@ -991,7 +1019,7 @@ function scaledMicrophonePeak(samples) {
 
 function renderLiveMicStatus() {
   if (!bootedLiveFmMic || !powerOn) {
-    liveMicStatus.textContent = 'preview only';
+    setText(liveMicStatus, 'preview only');
     return;
   }
   const port = adapter?.getMicPortState?.();
@@ -1015,7 +1043,7 @@ function handleMicBlock(samples) {
 function updateMicButtons() {
   micEnableButton.disabled = replayBusy || microphoneState === 'enabled' || microphoneState === 'requesting' || microphoneState === 'unsupported';
   micDisableButton.disabled = microphoneState !== 'enabled' && microphoneState !== 'requesting';
-  micStateOutput.textContent = microphoneState;
+  setText(micStateOutput, microphoneState);
   metrics.micState = microphoneState;
 }
 
@@ -1091,6 +1119,7 @@ function engineKind() {
 }
 
 function updateActionStates() {
+  updateSessionIndicators();
   bootButton.disabled = replayBusy;
   resetButton.disabled = replayBusy || !sessionHasImage;
   stopButton.disabled = replayBusy || !powerOn;
@@ -1144,6 +1173,7 @@ function createSession(kind) {
 }
 
 function replaceSession(kind = engineKind()) {
+  releaseAllPhysicalControls();
   stopFixturePlayback();
   bootedLiveFmMic = false;
   trackLiveMicStatus(false);
@@ -1215,6 +1245,8 @@ async function bootFromReset() {
     return;
   }
   bootButton.disabled = true;
+  releaseAllPhysicalControls();
+  statusNode.textContent = 'booting...';
   try {
     await disableMicrophone('reboot');
     resetObservationCapture();
@@ -1239,6 +1271,7 @@ async function bootFromReset() {
 
 function resetPower() {
   if (!session || !sessionHasImage) return;
+  releaseAllPhysicalControls();
   void disableMicrophone('reset');
   pttLocalHeld = false;
   cutOffLocalTransmitAudio();
@@ -1276,9 +1309,9 @@ function setLiveControl(controlName, pressedOrValue) {
   }
 }
 
-function press(control) {
-  if (activePhysicalControls.has(control.id)) return;
-  activePhysicalControls.add(control.id);
+function press(control, source) {
+  if (replayBusy || activePhysicalControls.has(control)) return;
+  activePhysicalControls.set(control, source);
   const name = control.dataset.control;
   if (name === 'PTT') {
     pttLocalHeld = true;
@@ -1291,9 +1324,9 @@ function press(control) {
   updateTransmitEditorState();
 }
 
-function release(control) {
-  if (!activePhysicalControls.has(control.id)) return;
-  activePhysicalControls.delete(control.id);
+function release(control, source) {
+  if (activePhysicalControls.get(control) !== source) return;
+  activePhysicalControls.delete(control);
   const name = control.dataset.control;
   if (name === 'PTT') {
     // Audio admission is local and fails closed immediately; the TX timeline
@@ -1306,27 +1339,43 @@ function release(control) {
 }
 
 function releaseAllPhysicalControls() {
-  for (const control of document.querySelectorAll('[data-matrix], [data-button]')) {
-    release(control);
-  }
+  for (const [control, source] of activePhysicalControls) release(control, source);
 }
 
 for (const control of document.querySelectorAll('[data-matrix], [data-button]')) {
+  // Only the initiating key or pointer owns the hold. Click is never a latch.
+  control.addEventListener('keydown', event => {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    event.preventDefault();
+    if (!event.repeat) press(control, event.key);
+  });
+  control.addEventListener('keyup', event => {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    event.preventDefault();
+    release(control, event.key);
+  });
+  control.addEventListener('blur', () => {
+    if (activePhysicalControls.has(control)) release(control, activePhysicalControls.get(control));
+  });
   control.addEventListener('pointerdown', event => {
     event.preventDefault();
+    if (event.button !== 0) return;
     try {
       control.setPointerCapture?.(event.pointerId);
     } catch {
       /* Synthetic Marionette events have no active pointer capture target. */
     }
-    press(control);
+    press(control, event.pointerId);
   });
-  control.addEventListener('mousedown', event => {
-    event.preventDefault();
-    press(control);
-  });
-  for (const name of ['pointerup', 'mouseup', 'pointerleave', 'pointercancel', 'lostpointercapture']) {
-    control.addEventListener(name, () => release(control));
+  for (const name of ['pointerup', 'pointerleave', 'pointercancel', 'lostpointercapture']) {
+    control.addEventListener(name, event => release(control, event.pointerId));
+  }
+  if (!globalThis.PointerEvent) {
+    control.addEventListener('mousedown', event => {
+      event.preventDefault();
+      if (event.button === 0) press(control, 'mouse');
+    });
+    for (const name of ['mouseup', 'mouseleave']) control.addEventListener(name, () => release(control, 'mouse'));
   }
 }
 window.addEventListener('blur', releaseAllPhysicalControls);
@@ -1465,6 +1514,7 @@ replayScenarioButton.addEventListener('click', async () => {
     return;
   }
   replayScenarioButton.disabled = true;
+  releaseAllPhysicalControls();
   replayBusy = true;
   updateActionStates();
   try {
@@ -1574,6 +1624,12 @@ window.addEventListener('pagehide', () => {
   releaseAllPhysicalControls();
   void disableMicrophone('pagehide');
 });
+
+for (const node of [statusNode, scenarioStatusNode]) {
+  new MutationObserver(() => {
+    node.classList.toggle('error', /error:|incomplete:|^select a firmware|^load a scenario/i.test(node.textContent));
+  }).observe(node, { childList: true });
+}
 
 createMicrophoneAdapter();
 buildRegisterRows();

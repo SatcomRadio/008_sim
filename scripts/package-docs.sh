@@ -41,6 +41,7 @@ for file in \
     docs/NOTICE.md \
     docs/coi-serviceworker.js \
     docs/index.html \
+    docs/uv008-ui.css \
     docs/m01.html \
     docs/m02.html \
     docs/app.mjs \

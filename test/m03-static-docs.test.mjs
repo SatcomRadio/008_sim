@@ -22,6 +22,7 @@ test('docs/index.html is the UV008 simulator entry point', () => {
     'id="tx-waterfall"', 'id="tx-audio-lane"', 'id="mic-enable"', 'id="tx-center"', 'id="tx-sensitivity"',
     'src="./coi-serviceworker.js"', 'src="./m02.mjs"', 'no real RF is emitted',
     'href="./m01.html"', 'href="./NOTICE.md"',
+    '<link rel="stylesheet" href="./uv008-ui.css">',
   ]) {
     assert.ok(html.includes(expected), `missing ${expected}`);
   }
@@ -58,14 +59,21 @@ test('all static module, script, worker, and asset URL references resolve inside
   ];
   const docsRoot = resolve(root);
   const failures = [];
-  const files = walk().filter(path => /\.(?:html|js|mjs)$/.test(path));
+  const files = walk().filter(path => /\.(?:html|js|mjs|css)$/.test(path));
   assert.ok(files.length > 10, 'expected packaged docs runtime files');
   for (const path of files) {
     const text = readFileSync(path, 'utf8');
     const generated = path.endsWith(`${sep}qemu-system-cskyv2.js`);
-    for (const pattern of patterns) {
+    const styles = path.endsWith('.css')
+      ? [/\burl\(\s*["']?([^"')\s]+)/gi, /@import\s+["']([^"']+)/gi]
+      : [/<link\b(?=[^>]*\brel=["']stylesheet["'])[^>]*\bhref=["']([^"']+)/gi];
+    for (const pattern of [...patterns, ...styles]) {
       for (const match of text.matchAll(pattern)) {
         const reference = match[1];
+        if (styles.includes(pattern) && /^(?:\/|[a-z][\w+.-]*:)/i.test(reference)) {
+          failures.push(`${path}: non-relative stylesheet dependency ${reference}`);
+          continue;
+        }
         if (generated && !reference.endsWith('qemu-system-cskyv2.js') && !reference.endsWith('qemu-system-cskyv2.wasm')) {
           continue;
         }
