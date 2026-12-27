@@ -1,0 +1,70 @@
+diff --git a/hw/csky/m02-uv008.c b/hw/csky/m02-uv008.c
+index 3210d3b..9b7f11d 100644
+--- a/hw/csky/m02-uv008.c
++++ b/hw/csky/m02-uv008.c
+@@ -1241,6 +1241,17 @@ static void uv008_lcd_byte(M02Uv008 *s, uint8_t byte, bool is_data)
+     }
+ }
+ 
++/* HR_C7000 sections 5.7.5.1-6: port and interrupt configuration. */
++static bool uv008_gpio_config_offset(hwaddr addr)
++{
++    switch (addr) {
++    case 0x00: case 0x04: case 0x30: case 0x34: case 0x38: case 0x3c:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+                                    unsigned size, MemTxAttrs attrs)
+ {
+@@ -1248,7 +1259,7 @@ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+     M02Uv008 *s = gb->s;
+     uint32_t *reg = s->gpio_reg[gb->bank];
+ 
+-    if (size != 4 || (addr != 0 && addr != 4 && addr != 0x30)) {
++    if (size != 4 || !uv008_gpio_config_offset(addr)) {
+         fprintf(stderr, "UV008 unexpected GPIO write off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+     }
+@@ -1303,7 +1314,7 @@ static MemTxResult uv008_gpio_read(void *opaque, hwaddr addr, uint64_t *data,
+         *data = uv008_gpio_ext_value(s, gb->bank);
+         return MEMTX_OK;
+     }
+-    if (addr != 0 && addr != 4 && addr != 0x30) {
++    if (!uv008_gpio_config_offset(addr)) {
+         fprintf(stderr, "UV008 unexpected GPIO read off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+     }
+@@ -1324,19 +1335,25 @@ static MemTxResult uv008_pwm_write(void *opaque, hwaddr addr, uint64_t data,
+ {
+     M02Uv008 *s = opaque;
+ 
+-    if (size != 4 || (addr != 0 && addr != 8 && addr != 0xc)) {
++    if (size != 4 || (addr & 3) || addr >= sizeof(s->pwm_reg)) {
+         fprintf(stderr, "UV008 unexpected PWM write off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+     }
+-    s->pwm_reg[addr / 4] = data;
++    s->pwm_reg[addr / 4] = data & (addr == 0 ? 0x3ffU : addr == 4 ? 0xffffU : UINT32_MAX);
+     return MEMTX_OK;
+ }
+ 
+ static MemTxResult uv008_pwm_read(void *opaque, hwaddr addr, uint64_t *data,
+                                  unsigned size, MemTxAttrs attrs)
+ {
+-    fprintf(stderr, "UV008 unexpected PWM read off=%#" PRIx64 "\n", (uint64_t)addr);
+-    return MEMTX_ERROR;
++    M02Uv008 *s = opaque;
++
++    if (size != 4 || (addr & 3) || addr >= sizeof(s->pwm_reg)) {
++        fprintf(stderr, "UV008 unexpected PWM read off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    *data = s->pwm_reg[addr / 4];
++    return MEMTX_OK;
+ }
+ 
+ static const MemoryRegionOps uv008_pwm_ops = {

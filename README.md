@@ -115,6 +115,16 @@ Use **Timeline** to select an event or scrub to a tick, and **Live** to return t
 
 In static mode the Wasm engine runs entirely in the browser. In local development mode with a native M02 executable, the Native QEMU engine streams frames and accepts input through the loopback API. Resetting either engine boots the last locally selected image again.
 
+### HR_C7000 register coverage
+
+The simulator implements the documented GPIO bank interrupt registers (`INTEN`, `INTMASK`, `INTTYPE_LEVEL`, `INT_POLARITY`, `INTSTATUS`, `RAW_INTSTATUS`, `PORTA_EOI`, and `GPIO_INTR_BOTH_EDGE`) and delivers bank interrupt lines at PIC source bits 15, 14, and 17 for GPIOA/B/C. The debounce table entry is marked read-only while the surrounding documentation treats debounce as configurable; the board model exposes a writable enable and approximates the unspecified hardware sampling source with two consecutive virtual 1 ms samples. External-pin readback remains the raw board input. GPIO pin IRQ timing beyond this level/edge model is not implemented.
+
+PWM channels 0–2 implement the documented `CFG`, `RPT`, `PER`, `FP`, and read-only `STATUS` registers. The default 24 MHz oscillator in §4.2.3 is represented by a fixed 24 MHz virtual-clock conversion, including continuous-mode boundary updates, one-shot cycle completion, software reset, and the analytical digital output bit. There is no PLL retiming, external trigger input, pin mux/wiring model, PWM IRQ/status latch at `0xff0`, per-edge callback, or host-wall-clock timing. See [Document 1](https://www.connectsystems.com/products/top/radios/CS120D/HR_C7000%20Document%201.pdf), Tables 4.12 and 4.6, and [Document 2](https://www.connectsystems.com/products/top/radios/CS120D/HR_C7000%20Document%202.pdf), Tables 20–23, §§5.7.3–5.7.5, Figures 46–49, and §5.8. These are synthetic peripheral semantics, not a stock-boot completeness claim.
+
+The tracked synthetic guests `fixtures/m02/gpio-irq.S` and `fixtures/m02/pwm.S` exercise these behaviors in both Native and Wasm through `test/m02-peripherals.test.mjs`. Set `CSKY_TOOLCHAIN_BIN` to the C-SKY toolchain `bin` directory before running that test file; without it, the peripheral tests skip explicitly.
+
+Document 1 (p. 11) and Document 2 (p. 89) both map `0x14150000` to SPI Master 3, dedicated to eFuse. Document 1 describes generic SPI registers; Document 2 gives instance-specific tables for SPI0–2, not SPI3. Neither specifies the fuse-side protocol or a device profile. An access to that address does not by itself establish an authentication requirement. SPI3 is unchanged.
+
 ## M04 deterministic scenarios, JSON CLI, and MCP
 
 M04 adds an input-authoritative replay format and two machine-readable interfaces in addition to the browser UI. All three interfaces use the same `uv008-m02` observation stream:

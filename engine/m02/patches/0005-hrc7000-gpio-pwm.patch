@@ -1,0 +1,346 @@
+diff --git a/hw/csky/m02-uv008.c b/hw/csky/m02-uv008.c
+index 9b7f11d..5cfb103 100644
+--- a/hw/csky/m02-uv008.c
++++ b/hw/csky/m02-uv008.c
+@@ -24,6 +24,14 @@
+ #define M02_UV008_RAM_SIZE 0x00050000
+ 
+ typedef struct M02Uv008 M02Uv008;
++typedef struct Uv008Pwm {
++    uint32_t reg[4], period, phase, next_period, next_phase;
++    uint64_t start, update;
++    uint32_t cycles;
++    unsigned mode;
++    bool fp_out, pending;
++} Uv008Pwm;
++
+ typedef struct Uv008GpioBank {
+     M02Uv008 *s;
+     unsigned bank;
+@@ -55,7 +63,8 @@ typedef struct M02Uv008 {
+     unsigned pll_reads;
+     uint32_t pll_status;
+     MemoryRegion gpio[3];
+-    uint32_t gpio_reg[3][0x54 / 4];
++    uint32_t gpio_reg[3][0x7c / 4];
++    uint32_t gpio_sample[3], gpio_filtered[3], gpio_edges[3];
+     Uv008GpioBank gpio_bank[3];
+     bool lcd_active;
+     bool lcd_on;
+@@ -72,7 +81,7 @@ typedef struct M02Uv008 {
+     uint32_t lcd_pixels_written;
+     uint16_t lcd_fb[160 * 128];
+     MemoryRegion pwm;
+-    uint32_t pwm_reg[4];
++    Uv008Pwm pwm_channel[3];
+     MemoryRegion adc;
+     uint32_t adc_intr;
+     uint32_t adc_channel;
+@@ -261,6 +270,8 @@ static uint32_t uv008_clamp_volume(int64_t volume)
+     return volume;
+ }
+ 
++static void uv008_gpio_sample(M02Uv008 *s, bool debounce_tick);
++
+ static void uv008_apply_input(M02Uv008 *s, uint32_t key_matrix_mask,
+                               uint32_t button_mask, int64_t rotary_steps,
+                               int64_t volume, bool have_rotary,
+@@ -280,6 +291,7 @@ static void uv008_apply_input(M02Uv008 *s, uint32_t key_matrix_mask,
+     s->rotary_target = new_rotary;
+     s->volume = new_volume;
+     uv008_emit_input(s, key_matrix_mask, button_mask, new_rotary, new_volume);
++    uv008_gpio_sample(s, false);
+ }
+ 
+ static int uv008_schedule_compare(const void *lhs, const void *rhs)
+@@ -1246,12 +1258,46 @@ static bool uv008_gpio_config_offset(hwaddr addr)
+ {
+     switch (addr) {
+     case 0x00: case 0x04: case 0x30: case 0x34: case 0x38: case 0x3c:
++    case 0x48: case 0x78:
+         return true;
+     default:
+         return false;
+     }
+ }
+ 
++static const unsigned uv008_gpio_irq[] = { 15, 14, 17 };
++
++static uint32_t uv008_gpio_raw_irq(M02Uv008 *s, unsigned bank)
++{
++    const uint32_t *r = s->gpio_reg[bank];
++    uint32_t level = ~(s->gpio_filtered[bank] ^ r[0x3c / 4]);
++
++    return ((s->gpio_edges[bank] & r[0x38 / 4]) |
++            (level & ~r[0x38 / 4])) &
++           r[0x30 / 4] & ~r[4 / 4];
++}
++
++/* Two consecutive virtual 1 ms samples approximate the documented debounce. */
++static void uv008_gpio_sample(M02Uv008 *s, bool debounce_tick)
++{
++    for (unsigned b = 0; b < 3; b++) {
++        const uint32_t *r = s->gpio_reg[b];
++        uint32_t pins = uv008_gpio_ext_value(s, b);
++        uint32_t accept = ~r[0x48 / 4];
++        if (debounce_tick) {
++            accept |= ~(pins ^ s->gpio_sample[b]);
++            s->gpio_sample[b] = pins;
++        }
++        uint32_t filtered = (pins & accept) | (s->gpio_filtered[b] & ~accept);
++        uint32_t changed = filtered ^ s->gpio_filtered[b];
++        s->gpio_filtered[b] = filtered;
++        uint32_t direction = ~(filtered ^ r[0x3c / 4]);
++        s->gpio_edges[b] |= changed & (direction | r[0x78 / 4]) &
++                            r[0x38 / 4] & r[0x30 / 4] & ~r[4 / 4];
++    }
++    uv008_pic_update(s);
++}
++
+ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+                                    unsigned size, MemTxAttrs attrs)
+ {
+@@ -1259,12 +1305,30 @@ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+     M02Uv008 *s = gb->s;
+     uint32_t *reg = s->gpio_reg[gb->bank];
+ 
+-    if (size != 4 || !uv008_gpio_config_offset(addr)) {
++    if (size != 4) {
++        fprintf(stderr, "UV008 unexpected GPIO write off=%#" PRIx64 "\n", (uint64_t)addr);
++        return MEMTX_ERROR;
++    }
++    if (addr == 0x4c) {
++        s->gpio_edges[gb->bank] &= ~(uint32_t)data;
++        uv008_pic_update(s);
++        return MEMTX_OK;
++    }
++    if (!uv008_gpio_config_offset(addr)) {
+         fprintf(stderr, "UV008 unexpected GPIO write off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+     }
+     uint32_t prev = reg[addr / 4];
+     reg[addr / 4] = data;
++    if (addr == 0x48) {
++        uint32_t newly_debounced = reg[addr / 4] & ~prev;
++        s->gpio_sample[gb->bank] =
++            (s->gpio_sample[gb->bank] & ~newly_debounced) |
++            (s->gpio_filtered[gb->bank] & newly_debounced);
++    }
++    if (addr == 0x30 || addr == 0x38 || addr == 4) {
++        s->gpio_edges[gb->bank] &= reg[0x30 / 4] & reg[0x38 / 4] & ~reg[4 / 4];
++    }
+     if (s->trx_present && gb->bank == 0 && (addr == 0 || addr == 4)) {
+         uv008_i2c_host_update(s);
+     }
+@@ -1296,6 +1360,12 @@ static MemTxResult uv008_gpio_write(void *opaque, hwaddr addr, uint64_t data,
+             s->lcd_shift = 0;
+         }
+     }
++    if ((((addr != 0 || gb->bank != 2) &&
++          (s->gpio_reg[0][0x30 / 4] | s->gpio_reg[1][0x30 / 4] |
++           s->gpio_reg[2][0x30 / 4]) != 0) ||
++         addr == 0x30)) {
++        uv008_gpio_sample(s, false);
++    }
+     return MEMTX_OK;
+ }
+ 
+@@ -1314,6 +1384,14 @@ static MemTxResult uv008_gpio_read(void *opaque, hwaddr addr, uint64_t *data,
+         *data = uv008_gpio_ext_value(s, gb->bank);
+         return MEMTX_OK;
+     }
++    if (addr == 0x40) {
++        *data = uv008_gpio_raw_irq(s, gb->bank) & ~reg[0x34 / 4];
++        return MEMTX_OK;
++    }
++    if (addr == 0x44) {
++        *data = uv008_gpio_raw_irq(s, gb->bank);
++        return MEMTX_OK;
++    }
+     if (!uv008_gpio_config_offset(addr)) {
+         fprintf(stderr, "UV008 unexpected GPIO read off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+@@ -1330,16 +1408,85 @@ static const MemoryRegionOps uv008_gpio_ops = {
+     .impl = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++static uint64_t uv008_pwm_clock_ticks(M02Uv008 *s)
++{
++    uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->clock_epoch_ns;
++
++    return ns / 125 * 3 + ns % 125 * 3 / 125;
++}
++
++static void uv008_pwm_advance(Uv008Pwm *p, uint64_t now)
++{
++    if (p->pending && now >= p->update) {
++        p->start = p->update;
++        p->period = p->next_period;
++        p->phase = p->next_phase;
++        p->pending = false;
++        if (!p->period) {
++            p->mode = 0;
++        }
++    }
++    if (p->mode == 1 && now - p->start >= (uint64_t)p->cycles * p->period) {
++        p->mode = 0;
++    }
++}
++
++static bool uv008_pwm_decode(hwaddr addr, unsigned *channel, unsigned *offset)
++{
++    unsigned ch = addr / 0x20;
++    unsigned off = addr % 0x20;
++
++    if ((addr & 3) || ch >= 3 || off > 0x10) {
++        return false;
++    }
++    *channel = ch;
++    *offset = off;
++    return true;
++}
++
+ static MemTxResult uv008_pwm_write(void *opaque, hwaddr addr, uint64_t data,
+                                   unsigned size, MemTxAttrs attrs)
+ {
+     M02Uv008 *s = opaque;
++    unsigned channel, offset;
+ 
+-    if (size != 4 || (addr & 3) || addr >= sizeof(s->pwm_reg)) {
++    if (size != 4 || !uv008_pwm_decode(addr, &channel, &offset) || offset == 0x10) {
+         fprintf(stderr, "UV008 unexpected PWM write off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+     }
+-    s->pwm_reg[addr / 4] = data & (addr == 0 ? 0x3ffU : addr == 4 ? 0xffffU : UINT32_MAX);
++    Uv008Pwm *p = &s->pwm_channel[channel];
++    uint64_t now = uv008_pwm_clock_ticks(s);
++    uv008_pwm_advance(p, now);
++    uint32_t old_cfg = p->reg[0];
++    p->reg[offset / 4] = (uint32_t)data &
++        (offset == 0 ? 0x3ffU : offset == 4 ? 0xffffU : UINT32_MAX);
++    if (offset != 0) {
++        return MEMTX_OK;
++    }
++
++    uint32_t rising = ~old_cfg & p->reg[0];
++    if (p->reg[0] & (1U << 1)) {
++        p->mode = 0;
++        p->pending = false;
++    } else if ((rising & (1U << 0)) && !p->mode) {
++        unsigned mode = (p->reg[0] >> 4) & 3;
++        unsigned evtrig = (p->reg[0] >> 6) & 3;
++        if ((mode == 1 || mode == 2) && p->reg[2] &&
++            (mode != 1 || (p->reg[1] && evtrig != 1 && evtrig != 2))) {
++            p->period = p->reg[2];
++            p->phase = p->reg[3];
++            p->cycles = p->reg[1];
++            p->fp_out = (p->reg[0] & (1U << 8)) != 0;
++            p->start = now;
++            p->pending = false;
++            p->mode = mode;
++        }
++    } else if (p->mode == 2 && (rising & (1U << 2))) {
++        p->next_period = p->reg[2];
++        p->next_phase = p->reg[3];
++        p->update = p->start + ((now - p->start) / p->period + 1) * p->period;
++        p->pending = true;
++    }
+     return MEMTX_OK;
+ }
+ 
+@@ -1347,12 +1494,29 @@ static MemTxResult uv008_pwm_read(void *opaque, hwaddr addr, uint64_t *data,
+                                  unsigned size, MemTxAttrs attrs)
+ {
+     M02Uv008 *s = opaque;
++    unsigned channel, offset;
+ 
+-    if (size != 4 || (addr & 3) || addr >= sizeof(s->pwm_reg)) {
++    if (size != 4 || !uv008_pwm_decode(addr, &channel, &offset)) {
+         fprintf(stderr, "UV008 unexpected PWM read off=%#" PRIx64 "\n", (uint64_t)addr);
+         return MEMTX_ERROR;
+     }
+-    *data = s->pwm_reg[addr / 4];
++    Uv008Pwm *p = &s->pwm_channel[channel];
++    if (offset != 0x10) {
++        *data = p->reg[offset / 4];
++        return MEMTX_OK;
++    }
++
++    uint64_t now = uv008_pwm_clock_ticks(s);
++    uv008_pwm_advance(p, now);
++    if (!p->mode) {
++        *data = p->reg[0] & (1U << 9);
++    } else {
++        uint64_t elapsed = now - p->start;
++        bool first = elapsed % p->period < p->phase;
++        bool out = first == p->fp_out;
++        *data = (out ? 0x200 : 0) | 0x100 |
++            (p->mode == 2 ? ((elapsed / p->period) & 0xff) : 0);
++    }
+     return MEMTX_OK;
+ }
+ 
+@@ -2095,6 +2259,15 @@ static void uv008_pic_update(M02Uv008 *s)
+ {
+     CSKYCPU *csky_cpu = CSKY_CPU(s->cpu);
+     CPUCSKYState *env = &csky_cpu->env;
++
++    for (unsigned bank = 0; bank < 3; bank++) {
++        uint32_t bit = 1U << uv008_gpio_irq[bank];
++        s->pic_pending_lo &= ~bit;
++        if (uv008_gpio_raw_irq(s, bank) & ~s->gpio_reg[bank][0x34 / 4]) {
++            s->pic_pending_lo |= bit;
++        }
++    }
++
+     uint32_t active_lo = s->pic_pending_lo & ~s->pic_reg[0x08 / 4];
+     uint32_t active_hi = s->pic_pending_hi & ~s->pic_reg[0x68 / 4];
+     int vec = -1;
+@@ -2356,6 +2529,7 @@ static void uv008_ms_timer_cb(void *opaque)
+ 
+     uv008_apply_due_schedule(s, tick_ms);
+     uv008_advance_rotary(s);
++    uv008_gpio_sample(s, true);
+     uv008_sample_ext_ports(s);
+     if (s->stop_tick_valid && !s->shutdown_requested && tick_ms >= s->stop_tick) {
+         s->shutdown_requested = true;
+@@ -2473,7 +2647,7 @@ static void m02_reset(void *opaque)
+     fixture->lcd_pixels_written = 0;
+     memset(fixture->lcd_fb, 0, sizeof(fixture->lcd_fb));
+     fixture->lcd_nonzero_pixels = 0;
+-    memset(fixture->pwm_reg, 0, sizeof(fixture->pwm_reg));
++    memset(fixture->pwm_channel, 0, sizeof(fixture->pwm_channel));
+     fixture->adc_intr = 0;
+     fixture->adc_channel = 0;
+     fixture->adc_status = 0;
+@@ -2531,6 +2705,11 @@ static void m02_reset(void *opaque)
+     fixture->rotary_target = 0;
+     fixture->rotary_qpos = 0;
+     fixture->volume = 0;
++    for (unsigned bank = 0; bank < 3; bank++) {
++        fixture->gpio_sample[bank] = uv008_gpio_ext_value(fixture, bank);
++        fixture->gpio_filtered[bank] = fixture->gpio_sample[bank];
++        fixture->gpio_edges[bank] = 0;
++    }
+     fixture->event_seq = 0;
+     fixture->observed_gpio1_dr = 0;
+     fixture->observed_timer0_ctrl = 0;
+@@ -2667,7 +2846,8 @@ static void m02_init(MachineState *machine)
+         fixture->gpio_bank[bank].s = fixture;
+         fixture->gpio_bank[bank].bank = bank;
+         memory_region_init_io(&fixture->gpio[bank], NULL, &uv008_gpio_ops,
+-                              &fixture->gpio_bank[bank], "m02.uv008.gpio", 0x54);
++                              &fixture->gpio_bank[bank], "m02.uv008.gpio",
++                              sizeof(fixture->gpio_reg[bank]));
+         memory_region_add_subregion(sysmem, uv008_gpio_base[bank],
+                                     &fixture->gpio[bank]);
+     }
+@@ -2675,7 +2855,7 @@ static void m02_init(MachineState *machine)
+                           "m02.uv008.pic", 0x6c);
+     memory_region_add_subregion(sysmem, 0x17000000, &fixture->pic);
+     memory_region_init_io(&fixture->pwm, NULL, &uv008_pwm_ops, fixture,
+-                          "m02.uv008.pwm", 0x10);
++                          "m02.uv008.pwm", 0x1000);
+     memory_region_add_subregion(sysmem, 0x140c0000, &fixture->pwm);
+     memory_region_init_io(&fixture->adc, NULL, &uv008_adc_ops, fixture,
+                           "m02.uv008.adc", 0x34);

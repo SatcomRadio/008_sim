@@ -34,6 +34,8 @@ The QEMU-derived runtime is built with these reviewable simulator patches from t
 - `engine/m02/patches/0001-m02-uv008-machine.patch`
 - `engine/m02/patches/0002-m04-deterministic-clock-and-observations.patch`
 - `engine/m02/patches/0003-m05-flash-fixture-and-trx-control.patch`
+- `engine/m02/patches/0004-hrc7000-config-registers.patch`
+- `engine/m02/patches/0005-hrc7000-gpio-pwm.patch`
 
 ## Licenses and source availability
 
