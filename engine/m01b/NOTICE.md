@@ -1,6 +1,6 @@
 # M01b source and build provenance
 
-This notice describes the local experimental M01b replacement-engine inputs. It is provenance information, not legal advice. No upstream contribution or distribution of the generated QEMU-derived artifacts has been made, and the generated native/wasm artifacts remain in ignored `build/` output.
+This notice describes the local experimental M01b replacement-engine inputs. It is provenance information, not legal advice. Native and Wasm build outputs are generated under ignored `build/` paths; packaged browser copies are tracked under `docs/runtime/`. See the [static distribution notice](../../docs/NOTICE.md).
 
 ## Pinned sources
 

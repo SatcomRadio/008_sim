@@ -6,61 +6,27 @@ M01 is a deliberately small C-SKY CK803S fixture runner. It executes only raw BI
 
 No proprietary radio firmware (`.bin`) or CPS files are bundled in this repository or in the static `docs/` site.
 
-## Execution and hosting modes
+## Build and Deploy
 
-### 1. Self-contained static site in `docs/`
-
-After packaging, `docs/` is a self-contained static website. `docs/index.html` always serves the latest UV008 simulator. `docs/m01.html` serves the M01/M01b fixture runner, and `docs/NOTICE.md` records source, license, patch, and toolchain provenance.
-
-Package the checked-in JavaScript modules and verified Wasm artifacts with:
-
-```sh
-sh scripts/package-docs.sh
-```
-
-The packaging step is idempotent, copies runtime files under `docs/runtime/`, rewrites only the packaged copies so the Node.js CLI continues to use `build/`, validates that rewritten imports resolve inside `docs/`, and refuses to package or retain any `.bin` file.
-
-Any static file host can serve the resulting directory. For example:
-
-```sh
-python3 -m http.server 8767 --bind 127.0.0.1 --directory docs
-```
-
-Then open `http://127.0.0.1:8767/`. The site also works from a subpath such as GitHub Pages' `/008_sim/` because application references are relative. The in-browser Wasm engine uses pthreads/shared memory and therefore needs cross-origin isolation. `docs/coi-serviceworker.js` installs a small service worker that adds COOP/COEP/CORP headers and reloads once. Browsers only permit service workers on HTTPS pages or loopback hosts such as `localhost` and `127.0.0.1`; plain HTTP on a non-loopback host cannot provide the required isolation.
-
-The static UV008 page never uploads firmware. Use its file picker to select a local firmware image. Native acceleration is automatically disabled in static mode because there is no `/api/m02/*` service.
-
-### 2. Local development server with optional Native QEMU
-
-For local development and optional real-time Native QEMU acceleration, run:
-
-```sh
-python3 scripts/serve-m01b.py --port 8765
-```
-
-Open `http://127.0.0.1:8765/`; the server redirects to `/docs/index.html`. It sends `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cache-Control: no-store`; serves only the explicit `docs/` application files and approved `docs/runtime/**` assets; never serves `.bin` firmware files; and exposes loopback-only `/api/m02/*` endpoints when `build/m02/native/qemu-system-cskyv2` is executable. When available, **Native QEMU (real-time)** is enabled and selected automatically. Otherwise the page uses the in-browser Wasm engine.
-
-The static Wasm mode works in current Firefox/Chromium-family browsers on Linux, macOS, and Windows when served with cross-origin isolation. Native QEMU is a local development convenience:
-
-- **Linux:** use the native Linux build produced by `scripts/build-m02-native.sh` with the documented host dependencies.
-- **macOS:** install the Xcode command-line tools and use Homebrew for QEMU build dependencies such as Ninja, pkg-config, GLib, pixman, libfdt, flex, and bison before adapting/running the native build in a Unix shell.
-- **Windows:** use WSL2 (recommended) or an MSYS2 environment with the corresponding C toolchain and QEMU dependencies; the Native QEMU helper assumes Unix process and filesystem semantics.
+Use the [build and deployment guide](BUILDING.md) to serve the checked-in browser bundle, build the Native QEMU loopback backend, rebuild the Wasm artifacts, or publish `docs/` to a static host. Static hosting does not provide Native QEMU.
 
 ## Toolchain
 
 M01 fixture builds require the already downloaded Xuantie-800 V3.10.33 / GCC 6.3.0 `csky-elfabiv2` toolchain. The expected archive is `csky-elfabiv2-tools-x86_64-minilibc-20250328.tar.gz` with SHA-256 `ad5c8564ada7fbf77acb952448b03a394d7aafb56c945b2f8698d598076a69f9`. The build script does not download or install tools.
 
+The fixture compiler is not needed for hosting the checked-in site, compiling QEMU, or building UV008 firmware.
+
 ## Build, test, and CLI
 
-Run these commands from this repository:
+Run these commands from this repository. The Wasm CLI examples need `build/m01b/wasm/` from the [engine rebuild instructions](BUILDING.md#rebuild-the-wasm-bundle).
 
 ```sh
-CSKY_BIN="$(realpath ../../.agents/temp/m01-csky/toolchain/bin)" sh scripts/build-m01.sh
-/usr/bin/node --test test/m01.test.mjs test/m01b.test.mjs test/m03-static-docs.test.mjs
-/usr/bin/node cli.mjs build/m01/fixture.bin
-/usr/bin/node cli.mjs build/m01/variant.bin
-/usr/bin/node cli.mjs --engine wasm build/m01/fixture.bin
-/usr/bin/node cli.mjs --engine wasm build/m01/variant.bin
+CSKY_BIN=/absolute/path/to/fixture-toolchain/bin sh scripts/build-m01.sh
+node --test test/m01.test.mjs test/m01b.test.mjs test/m03-static-docs.test.mjs
+node cli.mjs build/m01/fixture.bin
+node cli.mjs build/m01/variant.bin
+node cli.mjs --engine wasm build/m01/fixture.bin
+node cli.mjs --engine wasm build/m01/variant.bin
 ```
 
 The ELF inspection emitted by the M01 build must show a little-endian 32-bit C-SKY executable with entry `0x03001000` and an executable readable `LOAD` segment at that address. The raw BIN files are runner inputs and are not served by the web application.
@@ -87,7 +53,7 @@ Both return `{ reason, steps, pc, address, value }`; `runM01b` is asynchronous a
 
 ## M01/M01b browser fixture runner
 
-Open `docs/m01.html` through either hosting mode. With **Reference** selected (the default), choose `build/m01/fixture.bin` and verify:
+Open `docs/m01.html` through a static or local server described in the [build and deployment guide](BUILDING.md). With **Reference** selected (the default), choose `build/m01/fixture.bin` and verify:
 
 ```text
 0x00010000 = 0x00000105
@@ -107,7 +73,7 @@ Repeating with `build/m01/variant.bin` gives `0x00000035` with the same PC and s
 
 ## M02 UV008 simulator
 
-Open `docs/index.html` through either hosting mode. Choose a local firmware image, select the engine, then use **Boot** and **Stop** as power controls. No firmware is bundled. Wasm keeps the image in the browser; Native sends it to the local loopback bridge.
+Open `docs/index.html` through a static or local server described in the [build and deployment guide](BUILDING.md). Choose a local firmware image, select the engine, then use **Boot** and **Stop** as power controls. No firmware is bundled. Wasm keeps the image in the browser; Native sends it to the local loopback bridge.
 
 The operator panel and replay workbench share one timeline. They stack below 840 CSS pixels. Hold any of the 18 matrix keys, PTT, SK1, SK2 or TOP with a pointer or focus it and hold Space or Enter. Releasing the key or losing focus ends the hold. Click-only assistive activation cannot sustain PTT; use keyboard pass-through. A PTT request does not establish firmware TX. Rotary steps and volume use ordinary buttons and a slider.
 
@@ -143,7 +109,7 @@ No radio firmware is stored in this repository. Tests and examples expect the lo
 ../../references/closed_opendmr/OpenDMR_UV008_v9.6.bin
 ```
 
-relative to `submodule/simulator/` (in the reference checkout used for development, `/home/dbaselga/git/SDLC-template/references/closed_opendmr/OpenDMR_UV008_v9.6.bin`). The expected SHA-256 is `dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e`. Set `UV008_FIRMWARE_IMAGE=/path/to/OpenDMR_UV008_v9.6.bin` to override the test lookup. Do not copy the image into `submodule/simulator/`, `docs/`, or any checked-in fixture.
+relative to `submodule/simulator/`. The expected SHA-256 is `dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e`. Set `UV008_FIRMWARE_IMAGE=/path/to/OpenDMR_UV008_v9.6.bin` to override the test lookup. Do not copy the image into `submodule/simulator/`, `docs/`, or any checked-in fixture.
 
 ### `uv008.scenario.v1` format
 
@@ -270,18 +236,4 @@ The profile is disabled for ordinary replay. The legacy PTT preview and v2 scena
 
 ## QEMU source builds and provenance
 
-M01b/M02 QEMU source inputs are pinned in `engine/m01b/sources.lock` and prepared in ignored `build/` directories. The checkout preparation scripts verify pinned csky-qemu and upstream QEMU commits, install the overlay, apply reviewable patches, and generate board headers. They do not install toolchains.
-
-Relevant build commands are:
-
-```sh
-sh scripts/build-m01b-native.sh
-python3 scripts/check-m01b-native.py
-sh scripts/build-m01b-wasm.sh
-sh scripts/build-m02-native.sh
-sh scripts/build-m02-wasm.sh
-```
-
-Native builds require the QEMU host dependencies described by the csky-qemu overlay. Wasm builds require a prepared Emscripten SDK and wasm target sysroot matching QEMU's pinned `emsdk-wasm64-cross` recipe. The ignored local convenience environment files under `build/` record workspace-specific paths and are not tracked inputs.
-
-See `docs/NOTICE.md` and `engine/m01b/NOTICE.md` for exact pinned commits, toolchain components, patches, GPL/LGPL provenance, and distribution obligations.
+See the [QEMU build steps](BUILDING.md#prepare-the-pinned-engine-sources) for pinned checkout preparation, Native QEMU, Wasm rebuilds, and packaging. See [docs/NOTICE.md](docs/NOTICE.md) and [engine/m01b/NOTICE.md](engine/m01b/NOTICE.md) for exact pinned commits, toolchain components, patches, GPL/LGPL provenance, and distribution obligations.
