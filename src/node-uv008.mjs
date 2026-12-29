@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   accessSync,
   constants,
@@ -15,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker as NodeWorker } from 'node:worker_threads';
-import { makeBoardBootFixture, P02_FM_TX_PROFILE, parseFmTxBoardLine } from './fm-tx-validation.mjs';
+import { makeBoardBootFixture, P02_FM_TX_PROFILE, P03_FM_IMAGE_SHA256, P03_FM_PROFILE, parseFmTxBoardLine } from './fm-tx-validation.mjs';
 
 /**
  * Node.js UV008 engine adapters for createSimulatorSession.
@@ -348,6 +349,9 @@ export function createNativeUv008Adapter({
   async function boot(imageBytes, options = {}) {
     if (destroyed) throw new Error('native UV008 adapter has been destroyed');
     const image = normalizeImageBytes(imageBytes);
+    if (options.fmTxProfile === P03_FM_PROFILE && createHash('sha256').update(image).digest('hex') !== P03_FM_IMAGE_SHA256) {
+      throw new Error('P03 FM firmware image SHA-256 mismatch');
+    }
     const schedule = normalizeScheduleText(options.schedule);
     const stopTickMs = normalizeStopTick(options.stopTickMs);
     const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase, options.fmTxProfile);
@@ -679,6 +683,7 @@ export function createWasmUv008Adapter({
     const schedule = normalizeScheduleText(options.schedule);
     const stopTickMs = normalizeStopTick(options.stopTickMs);
     if (options.fmTxProfile === P02_FM_TX_PROFILE) throw new Error('P02 FM TX is only supported by native QEMU replay');
+    if (options.fmTxProfile === P03_FM_PROFILE) throw new Error('P03 FM is only supported by native QEMU replay');
     const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase, options.fmTxProfile);
     if (current) await terminateWasmRecord(current);
     if (destroyed) throw new Error('Wasm UV008 adapter has been destroyed');

@@ -1,4 +1,4 @@
-import { makeBoardBootFixture, makeFmTxBootFixture, P02_FM_TX_PROFILE, parseFmTxBoardLine } from '../../src/fm-tx-validation.mjs';
+import { makeBoardBootFixture, makeFmTxBootFixture, P02_FM_TX_PROFILE, P03_FM_PROFILE, parseFmTxBoardLine } from '../../src/fm-tx-validation.mjs';
 
 let module = null;
 let booted = false;
@@ -82,6 +82,7 @@ async function boot(options) {
   const image = options?.image ?? options;
   try {
     if (options.fmTxProfile === P02_FM_TX_PROFILE) throw new Error('P02 FM TX is only supported by the native Node replay runner');
+    if (options.fmTxProfile === P03_FM_PROFILE) throw new Error('P03 FM is only supported by the native Node replay runner');
     const fixture = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase, options.fmTxProfile);
     const liveMic = options.liveFmMic === true && options.fmTxCase === undefined && options.schedule === undefined;
     const memory = liveMic ? new WebAssembly.Memory({ initial: 32768, maximum: 32768, shared: true }) : null;

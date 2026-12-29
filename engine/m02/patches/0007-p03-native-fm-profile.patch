@@ -1,0 +1,95 @@
+--- a/hw/csky/m02-uv008.c
++++ b/hw/csky/m02-uv008.c
+@@ -22,6 +22,7 @@
+ #define M02_UV008_RESET_PC 0x03001000
+ #define M02_UV008_RAM_ADDRESS 0x00010000
+ #define M02_UV008_RAM_SIZE 0x00050000
++#define UV008_P03_SPEAKER_PINS ((1U << 15) | (1U << 21))
+ 
+ typedef struct M02Uv008 M02Uv008;
+ typedef struct Uv008Pwm {
+@@ -106,6 +107,7 @@
+     bool trx_present;
+     bool trx_trace;
+     bool mmio_trace;
++    bool p03_fm_rx;
+     uint64_t mmio_diag_seq;
+     uint32_t modem_reg[0x5a0 / 4];
+     uint32_t dac_reg[0x14 / 4];
+@@ -1320,6 +1322,12 @@
+     }
+     uint32_t prev = reg[addr / 4];
+     reg[addr / 4] = data;
++    if (s->p03_fm_rx && gb->bank == 1 && addr == 0 && ((prev ^ data) & UV008_P03_SPEAKER_PINS)) {
++        printf("UV008_BOARD {\"schema\":\"uv008.board.v1\",\"tickMs\":%" PRId64
++               ",\"seq\":%" PRIu64 ",\"device\":\"gpio\",\"kind\":\"reg-write\",\"value\":%u}\n",
++               uv008_tick_ms(s), s->board_seq++, (uint32_t)data & UV008_P03_SPEAKER_PINS);
++        fflush(stdout);
++    }
+     if (addr == 0x48) {
+         uint32_t newly_debounced = reg[addr / 4] & ~prev;
+         s->gpio_sample[gb->bank] =
+@@ -1731,6 +1739,10 @@
+         error_report("invalid UV008 8 kHz analog fixture bounds");
+         exit(EXIT_FAILURE);
+     }
++    if (s->p03_fm_rx && mode != 0) {
++        error_report("P03 supports native FM RX only");
++        exit(EXIT_FAILURE);
++    }
+     s->analog_fixture = (uint8_t *)data;
+     s->analog_start_ms = first;
+     s->analog_blocks = blocks;
+@@ -1893,11 +1905,15 @@
+ {
+     uint8_t output[16];
+ 
++    const bool speaker_routed = s->p03_fm_rx ?
++        (s->gpio_reg[1][0] & UV008_P03_SPEAKER_PINS) == UV008_P03_SPEAKER_PINS :
++        (s->gpio_reg[0][0] & 0x00020000) && !(s->gpio_reg[1][0] & 0x08000000);
++
+     if (!uv008_analog_carrier(s, tick) ||
+-        s->trx_regs[0x47] != (s->analog_am ? 0x7340 : 0x7140) ||
++        s->trx_regs[0x47] != (s->p03_fm_rx ? 0x6142 : s->analog_am ? 0x7340 : 0x7140) ||
+         s->modem_reg[(0x80 - 0x60) / 4] != 0x40 ||
+         s->modem_reg[(0x100 - 0x60) / 4] != 0x80 ||
+-        !(s->gpio_reg[0][0] & 0x00020000) || (s->gpio_reg[1][0] & 0x08000000)) {
++        !speaker_routed) {
+         return;
+     }
+     unsigned first = (tick - s->analog_start_ms) * 8;
+@@ -2745,8 +2761,9 @@
+ #ifndef __EMSCRIPTEN__
+     const char *profile = getenv("UV008_TRX_PROFILE");
+     const bool p02_profile = g_strcmp0(profile, "uv008-p02-native-fm-tx-v1") == 0;
++    const bool p03_profile = g_strcmp0(profile, "uv008-p03-native-fm-v1") == 0;
+ 
+-    if (profile && strcmp(profile, "uv008-v9.6-control-v1") != 0 && !p02_profile) {
++    if (profile && strcmp(profile, "uv008-v9.6-control-v1") != 0 && !p02_profile && !p03_profile) {
+         error_report("unsupported UV008 transceiver profile: %s", profile);
+         exit(EXIT_FAILURE);
+     }
+@@ -2756,6 +2773,12 @@
+     fixture->m17_rx_path = g_getenv("UV008_M17_RX_PATH");
+     fixture->m17_tx_fixture = g_getenv("UV008_M17_TX") &&
+         strcmp(g_getenv("UV008_M17_TX"), "1") == 0;
++    fixture->p03_fm_rx = p03_profile && fixture->analog_fixture_path != NULL;
++    if (p03_profile && ((fixture->mic_fixture_path != NULL) == (fixture->analog_fixture_path != NULL) ||
++        fixture->m17_rx_path || g_getenv("UV008_M17_TX"))) {
++        error_report("P03 profile requires exactly one native FM mic or analog fixture");
++        exit(EXIT_FAILURE);
++    }
+     if (p02_profile && (fixture->analog_fixture_path || fixture->m17_rx_path || fixture->m17_tx_fixture)) {
+         error_report("P02 profile only supports native FM TX");
+         exit(EXIT_FAILURE);
+@@ -2912,8 +2935,8 @@
+         const char *expected_hash = "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e";
+         const char *expected_profile = "uv008-v9.6-control-v1";
+ #ifndef __EMSCRIPTEN__
+-        if (p02_profile) {
+-            expected_hash = "6506703e833fc3af2f03893304e5a37713426cdeca4c8d7a254baddecef2f047";
++        if (p02_profile || p03_profile) {
++            expected_hash = p03_profile ? "d11ace1bd75e61a0b6e3f4eecc326eb7483e8591556dbebbac65e7428995c9a4" : "6506703e833fc3af2f03893304e5a37713426cdeca4c8d7a254baddecef2f047";
+             expected_profile = profile;
+         }
+ #endif

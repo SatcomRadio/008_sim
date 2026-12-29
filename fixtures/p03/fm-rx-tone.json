@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "uv008.scenario.v3",
+  "name": "p03-native-fm-rx-tone",
+  "initialState": { "mode": "reset" },
+  "seed": 0,
+  "stopTickMs": 12000,
+  "firmwareRef": {
+    "expectedSha256": "d11ace1bd75e61a0b6e3f4eecc326eb7483e8591556dbebbac65e7428995c9a4"
+  },
+  "validation": { "profile": "uv008-p03-native-fm-v1", "caseId": "fm-rx-tone" },
+  "inputs": []
+}

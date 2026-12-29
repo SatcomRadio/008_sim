@@ -7,6 +7,8 @@ export const FM_TX_PROFILE = 'uv008-v9.6-control-v1';
 export const FM_TX_IMAGE_SHA256 = 'dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e';
 export const P02_FM_TX_PROFILE = 'uv008-p02-native-fm-tx-v1';
 export const P02_FM_TX_IMAGE_SHA256 = '6506703e833fc3af2f03893304e5a37713426cdeca4c8d7a254baddecef2f047';
+export const P03_FM_PROFILE = 'uv008-p03-native-fm-v1';
+export const P03_FM_IMAGE_SHA256 = 'd11ace1bd75e61a0b6e3f4eecc326eb7483e8591556dbebbac65e7428995c9a4';
 export const FM_TX_SCENARIO_VERSION = 'uv008.scenario.v3';
 export const FM_TX_BOARD_LIMIT = 4096;
 
@@ -57,6 +59,9 @@ const ANALOG_STOP = 12000;
 const ANALOG_BLOCKS = 1000;
 const ANALOG_FREQUENCY = 0x00dbba44;
 const ANALOG_CASES = /^(fm|am)-rx-(tone|detuned|altered)$/;
+const P03_FM_RX_CASES = /^fm-rx-(tone|detuned|altered)$/;
+const P03_SPEAKER_AMP = 1 << 21;
+const P03_SPEAKER_MASK = (1 << 15) | P03_SPEAKER_AMP;
 const ANALOG_HASHES = Object.freeze({
   'fm-rx-tone': 'fa8009702a8a8c9e6b37060a408de35c2eff998c366926bdd2d5573f61203e63',
   'fm-rx-detuned': '8316c7767a1f5273ab9c91fb3ec45dc999c7b1c88b7c359d62524bf96f68fb47',
@@ -85,11 +90,12 @@ export function boardValidationStop(caseId) {
 }
 
 export function makeBoardBootFixture(caseId, profile = FM_TX_PROFILE) {
-  if (profile !== FM_TX_PROFILE) return makeFmTxBootFixture(caseId, profile);
-  if (isM17TxCase(caseId)) {
+  const p03 = profile === P03_FM_PROFILE;
+  if (profile !== FM_TX_PROFILE && !(p03 && P03_FM_RX_CASES.test(caseId))) return makeFmTxBootFixture(caseId, profile);
+  if (!p03 && isM17TxCase(caseId)) {
     return { profile: FM_TX_PROFILE, m17Tx: true, mic: makeM17TxFixture(), flash: calibrationSeed('valid') };
   }
-  if (isM17RxCase(caseId)) {
+  if (!p03 && isM17RxCase(caseId)) {
     return { profile: FM_TX_PROFILE, m17Rx: makeM17RxFixture(caseId), flash: calibrationSeed('valid') };
   }
   const analogCase = ANALOG_CASES.exec(caseId);
@@ -112,7 +118,7 @@ export function makeBoardBootFixture(caseId, profile = FM_TX_PROFILE) {
     phase = (phase + value) & 0xffff;
   }
   if (!am) view.setUint16(24 + samples * 2, phase, true);
-  return { profile: FM_TX_PROFILE, analog, flash: calibrationSeed('valid') };
+  return { profile, analog, flash: p03 ? p02CalibrationSeed('valid') : calibrationSeed('valid') };
 }
 
 // Sparse ranges of the local synthetic v3 calibration payload; no factory
@@ -194,7 +200,7 @@ function p02CalibrationSeed(kind) {
 }
 
 export function makeFmTxBootFixture(caseId, profile = FM_TX_PROFILE) {
-  if (profile !== FM_TX_PROFILE && profile !== P02_FM_TX_PROFILE) throw new Error('Unknown FM TX profile');
+  if (![FM_TX_PROFILE, P02_FM_TX_PROFILE, P03_FM_PROFILE].includes(profile)) throw new Error('Unknown FM TX profile');
   if (!Object.hasOwn(CASES, caseId)) throw new Error('Unknown FM TX fixture case');
   const mic = new Uint8Array(16 + (END - START) * 16);
   mic.set(new TextEncoder().encode('UV8MIC01'));
@@ -205,7 +211,7 @@ export function makeFmTxBootFixture(caseId, profile = FM_TX_PROFILE) {
     const cycle = TONE[Number(tick >= SPLIT) ^ Number(caseId === 'wrong-tone')];
     cycle.forEach((sample, index) => view.setInt16(16 + (tick - START) * 16 + index * 2, sample, true));
   }
-  const makeSeed = profile === P02_FM_TX_PROFILE ? p02CalibrationSeed : calibrationSeed;
+  const makeSeed = profile === FM_TX_PROFILE ? calibrationSeed : p02CalibrationSeed;
   return { profile, mic, flash: makeSeed(CASES[caseId]) };
 }
 
@@ -218,23 +224,24 @@ const CONTROLS = Object.freeze([
 
 export function validateFmTxScenario(scenario) {
   const { caseId, profile } = scenario.validation ?? {};
-  const candidate = profile === P02_FM_TX_PROFILE;
+  const p03 = profile === P03_FM_PROFILE;
+  const candidate = p03 || profile === P02_FM_TX_PROFILE;
   const analogCase = ANALOG_CASES.exec(caseId);
   const digital = isM17RxCase(caseId) || isM17TxCase(caseId);
-  const accepted = candidate ? Object.hasOwn(CASES, caseId)
+  const accepted = candidate ? Object.hasOwn(CASES, caseId) || (p03 && P03_FM_RX_CASES.test(caseId))
     : profile === FM_TX_PROFILE && (digital || analogCase || Object.hasOwn(CASES, caseId));
   if (!accepted ||
       Object.keys(scenario.validation).length !== 2) {
     throw new Error('Invalid FM TX validation profile or fixture case');
   }
-  const expectedImage = candidate ? P02_FM_TX_IMAGE_SHA256 : FM_TX_IMAGE_SHA256;
+  const expectedImage = p03 ? P03_FM_IMAGE_SHA256 : candidate ? P02_FM_TX_IMAGE_SHA256 : FM_TX_IMAGE_SHA256;
   if (scenario.firmwareRef.expectedSha256?.toLowerCase() !== expectedImage ||
       scenario.stopTickMs !== boardValidationStop(caseId) || scenario.tx !== undefined) {
     throw new Error('Board validation requires the pinned image and stop tick, and no legacy tx settings');
   }
-  // P02 boots directly to its VFO with the RF present; MENU/OK would open a menu.
+  // P02/P03 boot directly to their VFO with the RF present; MENU/OK would open a menu.
   const expected = candidate
-    ? (caseId === 'idle' ? [] : CONTROLS.slice(2))
+    ? ((caseId === 'idle' || analogCase) ? [] : CONTROLS.slice(2))
     : digital
     ? [[3000, 'MENU_OK', true], [3130, 'MENU_OK', false], ...AM_CONTROLS.slice(0, 12),
       [5900, 'LEFT', true], [6850, 'LEFT', false], ...AM_CONTROLS.slice(-2),
@@ -266,6 +273,12 @@ export function parseFmTxBoardLine(line) {
     if (['reg-read', 'reg-write'].includes(kind) && uint(reg, 255) &&
         uint(oldValue, 65535) && uint(newValue, 65535)) return { ...common, reg, oldValue, newValue };
   }
+  if (device === 'gpio') {
+    const { value } = event;
+    if (kind === 'reg-write' && uint(value, 0xffffffff) && (value & ~P03_SPEAKER_MASK) === 0) {
+      return { ...common, value };
+    }
+  }
   if (device === 'baseband') {
     const { address, value } = event;
     if (kind === 'reg-write' && KNOWN_BASEBAND.has(address) && uint(value, 0xffffffff)) {
@@ -295,14 +308,16 @@ export function parseFmTxBoardLine(line) {
 export function assessFmTx(caseId, board, canonical, {
   throughTickMs = STOP, finished = false, overflow = false, profile = FM_TX_PROFILE,
 } = {}) {
-  if (profile !== FM_TX_PROFILE && profile !== P02_FM_TX_PROFILE) throw new Error('Unknown FM TX profile');
-  const candidate = profile === P02_FM_TX_PROFILE;
+  if (![FM_TX_PROFILE, P02_FM_TX_PROFILE, P03_FM_PROFILE].includes(profile)) throw new Error('Unknown FM TX profile');
+  const p03 = profile === P03_FM_PROFILE;
+  if (p03 && !Object.hasOwn(CASES, caseId)) throw new Error('Unknown P03 FM TX case');
+  const candidate = p03 || profile === P02_FM_TX_PROFILE;
   const seedHashes = candidate ? P02_SEED_HASHES : SEED_HASHES;
   const refusalFrame = candidate ? '212c0fee' : '5f464762';
   const result = {
     schemaVersion: 'uv008.fm-tx-validation.v1',
     profile,
-    imageSha256: candidate ? P02_FM_TX_IMAGE_SHA256 : FM_TX_IMAGE_SHA256,
+    imageSha256: p03 ? P03_FM_IMAGE_SHA256 : candidate ? P02_FM_TX_IMAGE_SHA256 : FM_TX_IMAGE_SHA256,
     caseId,
     seedSha256: seedHashes[CASES[caseId]],
     oracle: 'uv008-ideal-modulation-tone-v1',
@@ -423,6 +438,8 @@ export function assessBoardValidation(caseId, board, canonical, options) {
     if (!Object.hasOwn(CASES, caseId)) throw new Error('P02 only supports FM TX');
     return assessFmTx(caseId, board, canonical, options);
   }
+  const p03 = options?.profile === P03_FM_PROFILE;
+  if (p03 && !P03_FM_RX_CASES.test(caseId)) return assessFmTx(caseId, board, canonical, options);
   if (isM17TxCase(caseId)) {
     return { ...assessM17Tx(caseId, board, options), profile: FM_TX_PROFILE,
       imageSha256: FM_TX_IMAGE_SHA256, seedSha256: SEED_HASHES.valid };
@@ -438,8 +455,9 @@ export function assessBoardValidation(caseId, board, canonical, options) {
   const am = mode === 'am';
   const detuned = check === 'detuned';
   const result = {
-    schemaVersion: 'uv008.analog-rx-validation.v1', profile: FM_TX_PROFILE,
-    imageSha256: FM_TX_IMAGE_SHA256, caseId, seedSha256: SEED_HASHES.valid,
+    schemaVersion: 'uv008.analog-rx-validation.v1', profile: p03 ? P03_FM_PROFILE : FM_TX_PROFILE,
+    imageSha256: p03 ? P03_FM_IMAGE_SHA256 : FM_TX_IMAGE_SHA256, caseId,
+    seedSha256: p03 ? P02_SEED_HASHES.valid : SEED_HASHES.valid,
     oracle: `uv008-ideal-${mode}-speaker-tone-v1`,
     stimulusSha256: ANALOG_HASHES[caseId],
     referenceStimulusSha256: ANALOG_HASHES[`${mode}-rx-tone`],
@@ -449,11 +467,13 @@ export function assessBoardValidation(caseId, board, canonical, options) {
   const trx = new Map();
   const bb = new Map();
   const captured = new Set();
-  const openWord = am ? 0x7340 : 0x7140;
+  const openWord = p03 ? 0x6142 : am ? 0x7340 : 0x7140;
+  const closeWord = p03 ? 0x6042 : 0x7040;
+  let speakerPins = 0;
   const tuning = () => trx.get(0x38) === 0xba44 && trx.get(0x39) === 0x00db;
   const route = () => tuning() && trx.get(3) === 0xbff1 && trx.get(0x47) === openWord &&
     trx.get(0x4a) === (am ? 0x5450 : 0x5446) && bb.get(0x11000080) === 0x40 &&
-    bb.get(0x11000100) === 0x80;
+    bb.get(0x11000100) === 0x80 && (!p03 || speakerPins === P03_SPEAKER_MASK);
   const fail = (assertion, tickMs, sampleIndex = null) => {
     result.firstMismatch ??= { assertion, tickMs, sampleIndex };
   };
@@ -470,10 +490,16 @@ export function assessBoardValidation(caseId, board, canonical, options) {
         if (event.newValue === openWord) {
           if (detuned || result.enableTickMs !== null || tick >= ANALOG_START + 50) fail('unexpected-rx-enable', tick);
           result.enableTickMs ??= tick;
-        } else if (event.newValue === 0x7040 && result.enableTickMs !== null) {
+        } else if (event.newValue === closeWord && result.enableTickMs !== null) {
           if (tick < ANALOG_START + ANALOG_BLOCKS) fail('premature-rx-disable', tick);
           result.disableTickMs ??= tick;
         }
+      }
+    } else if (p03 && event.device === 'gpio' && event.kind === 'reg-write') {
+      speakerPins = event.value;
+      if ((speakerPins & P03_SPEAKER_AMP) !== 0 && tick >= ANALOG_START &&
+          (detuned || result.enableTickMs === null || result.disableTickMs !== null)) {
+        fail('unexpected-speaker-route', tick);
       }
     } else if (event.device === 'baseband' && event.kind === 'reg-write') {
       bb.set(event.address, event.value);
@@ -482,6 +508,7 @@ export function assessBoardValidation(caseId, board, canonical, options) {
       result.outputSamples += event.count;
       const offset = tick - ANALOG_START;
       if (event.port !== 'speaker-out' || detuned || !route() || result.enableTickMs === null ||
+          (p03 && (tick <= result.enableTickMs || event.count !== 8)) ||
           offset < 0 || offset >= ANALOG_BLOCKS || captured.has(tick)) {
         fail('unexpected-speaker-output', tick, event.firstSample);
       }
@@ -499,9 +526,13 @@ export function assessBoardValidation(caseId, board, canonical, options) {
   if (!seq || !tuning() || trx.get(0x4a) !== (am ? 0x5450 : 0x5446)) {
     fail('missing-firmware-rx-configuration', throughTickMs);
   }
+  if (p03 && ((speakerPins & P03_SPEAKER_AMP) !== 0 || (!detuned && trx.get(0x47) !== closeWord))) {
+    fail('missing-firmware-rx-disable', throughTickMs);
+  }
   if (!detuned) {
     if (result.enableTickMs === null) fail('missing-firmware-rx-enable', ANALOG_START + 50);
-    if (result.disableTickMs === null || result.firmwareRxActive) fail('missing-firmware-rx-disable', throughTickMs);
+    if (result.disableTickMs === null || result.firmwareRxActive ||
+        (p03 && result.disableTickMs >= ANALOG_STOP)) fail('missing-firmware-rx-disable', throughTickMs);
     for (let tick = Math.min(ANALOG_START + 50, (result.enableTickMs ?? ANALOG_START + 49) + 1);
       tick < ANALOG_START + ANALOG_BLOCKS; tick++) {
       if (!captured.has(tick)) {
