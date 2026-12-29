@@ -33,7 +33,6 @@ const volumeSlider = document.querySelector('#volume-slider');
 const volumeValue = document.querySelector('#volume-value');
 const scenarioFileInput = document.querySelector('#scenario-file');
 const loadDemoScenarioButton = document.querySelector('#load-demo-scenario');
-const saveScenarioButton = document.querySelector('#save-scenario');
 const replaySpeedSelect = document.querySelector('#replay-speed');
 const replayScenarioButton = document.querySelector('#replay-scenario');
 const scenarioStatusNode = document.querySelector('#scenario-status');
@@ -48,6 +47,8 @@ const registersTable = document.querySelector('#registers');
 const timelineScrub = document.querySelector('#timeline-scrub');
 const timelineTick = document.querySelector('#timeline-tick');
 const timelineLiveButton = document.querySelector('#timeline-live');
+const timelineRecordButton = document.querySelector('#timeline-record');
+const timelineRecordingStatus = document.querySelector('#timeline-recording-status');
 const timelineEventsNode = document.querySelector('#timeline-events');
 const txCenterInput = document.querySelector('#tx-center');
 const txBandwidthInput = document.querySelector('#tx-bandwidth');
@@ -176,6 +177,7 @@ let cachedFirmwareFile = null;
 let cachedFirmwareBytes = null;
 let scenario = null;
 let replayBusy = false;
+let bootBusy = false;
 let replayStopTick = null;
 let maxObservedTick = null;
 let scrubbed = false;
@@ -384,6 +386,11 @@ function updateSessionIndicators() {
 }
 
 function updateMetricsNode() {
+  const diagnostics = session?.getDiagnostics?.();
+  metrics.retainedLiveInputs = diagnostics?.retainedLiveInputs ?? 0;
+  metrics.retainedFrameSnapshots = diagnostics?.retainedFrameSnapshots ?? 0;
+  metrics.pendingInputEchoes = diagnostics?.pendingInputEchoes ?? 0;
+  metrics.recording = session?.getRecording?.() ?? null;
   updateSessionIndicators();
   setText(frameInfo, metrics.displayedFrameTickMs === null ? '160 × 128 · No frame'
     : `Frame ${metrics.displayedFrameHash} · ${metrics.displayedFrameTickMs} ms`);
@@ -593,7 +600,11 @@ function inputStateFromEvent(event) {
 }
 
 function controlStateAtTick(tick) {
-  const state = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
+  const baseline = session?.getRecordingBaselineControls?.();
+  const recording = session?.getRecording?.();
+  const state = baseline && recording && tick >= recording.startTickMs
+    ? { ...baseline }
+    : { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };
   if (!session) return state;
   for (const event of session.getTimeline().events) {
     if (event.type !== 'input' || !Number.isInteger(event.tickMs) || event.tickMs > tick) continue;
@@ -723,20 +734,41 @@ function flushTimelineEvents() {
   for (const { type, event } of pending) appendTimelineEvent(type, event);
 }
 
+function timelineBounds() {
+  const interval = session?.getRecording?.() ?? null;
+  const minimum = interval?.startTickMs ?? 0;
+  const maximum = interval
+    ? (interval.endTickMs ?? Math.max(minimum, maxObservedTick ?? 0))
+    : replayStopTick === null
+      ? 0
+      : Math.max(replayStopTick, maxObservedTick ?? 0);
+  return { interval, minimum, maximum };
+}
+
 function updateTimelineBounds() {
-  const stop = replayStopTick ?? 0;
-  const maximum = Math.max(maxObservedTick ?? 0, stop);
+  const { interval, minimum, maximum } = timelineBounds();
+  timelineScrub.min = String(minimum);
   timelineScrub.max = String(maximum);
-  timelineScrub.disabled = maximum < 1;
+  timelineScrub.disabled = maximum <= minimum;
+  const liveTick = maxObservedTick ?? maximum;
   if (!scrubbed) {
     timelineScrub.value = String(maximum);
-    timelineTick.textContent = `${maximum} live`;
+    timelineTick.textContent = `${liveTick} live`;
   } else {
-    if (scrubTick !== null && scrubTick > maximum) scrubTick = maximum;
-    timelineScrub.value = String(scrubTick ?? 0);
-    timelineTick.textContent = `${scrubTick ?? 0} paused`;
+    if (scrubTick !== null) scrubTick = Math.min(maximum, Math.max(minimum, scrubTick));
+    timelineScrub.value = String(scrubTick ?? minimum);
+    timelineTick.textContent = `${scrubTick ?? minimum} paused`;
   }
   timelineLiveButton.disabled = !scrubbed;
+  if (interval?.active === true) {
+    setText(timelineRecordingStatus, `Recording from ${minimum} ms`);
+  } else if (interval) {
+    setText(timelineRecordingStatus, `Recorded ${minimum}–${maximum} ms (inspection only)`);
+  } else if (replayStopTick !== null) {
+    setText(timelineRecordingStatus, 'Scenario replay');
+  } else {
+    setText(timelineRecordingStatus, 'Recording off');
+  }
   metrics.timelineMaxTick = maximum;
 }
 
@@ -907,7 +939,8 @@ function updateTransmitMetrics(transmit) {
 }
 
 function renderTransmitState(tick, { preview = false } = {}) {
-  const transmit = transmitProjectionAt(tick);
+  const interactiveInterval = session?.getRecording?.() ?? null;
+  const transmit = interactiveInterval && !preview ? null : transmitProjectionAt(tick);
   renderTxWaterfall(transmit, tick, { preview });
   renderTxAudioLane(transmit, tick);
   updateTransmitMetrics(transmit);
@@ -971,27 +1004,38 @@ function noteObservationTick(event) {
   maxObservedTick = maxObservedTick === null ? event.tickMs : Math.max(maxObservedTick, event.tickMs);
 }
 
+function observationCaptureEnabled() {
+  return session?.getObservationCaptureEnabled?.() === true ||
+    (replayBusy && replayStopTick !== null);
+}
+
 function observeInput(event) {
-  metrics.inputEvents += 1;
   noteObservationTick(event);
-  pendingTimelineEvents.push({ type: 'input', event });
+  if (observationCaptureEnabled()) {
+    metrics.inputEvents += 1;
+    pendingTimelineEvents.push({ type: 'input', event });
+  }
   syncCountMetrics();
   scheduleUiRefresh();
 }
 
 function observeRegister(event) {
-  metrics.registerEvents += 1;
   noteObservationTick(event);
-  pendingTimelineEvents.push({ type: 'register', event });
+  if (observationCaptureEnabled()) {
+    metrics.registerEvents += 1;
+    pendingTimelineEvents.push({ type: 'register', event });
+  }
   syncCountMetrics();
   scheduleUiRefresh();
 }
 
 function observeFrame(event) {
-  metrics.frameEvents += 1;
   noteObservationTick(event);
-  trackFrameObservation(event);
-  pendingTimelineEvents.push({ type: 'frame', event });
+  if (observationCaptureEnabled()) {
+    metrics.frameEvents += 1;
+    trackFrameObservation(event);
+    pendingTimelineEvents.push({ type: 'frame', event });
+  }
   if (!scrubbed) renderFrameToCanvas(event);
   syncCountMetrics();
   scheduleUiRefresh();
@@ -1085,8 +1129,7 @@ function cutOffLocalTransmitAudio() {
   txMeter.value = 0;
 }
 
-function resetObservationCapture({ keepReplayStop = false } = {}) {
-  stopFixturePlayback();
+function clearTimelineUi() {
   metrics.inputEvents = 0;
   metrics.registerEvents = 0;
   metrics.frameEvents = 0;
@@ -1095,7 +1138,6 @@ function resetObservationCapture({ keepReplayStop = false } = {}) {
   metrics.firstFrameHashes = [];
   metrics.logicalFrameHashes = [];
   metrics.replayReason = null;
-  maxObservedTick = null;
   observedFrameMetadata = [];
   rawFirstFrameHashes = [];
   pendingTimelineEvents.splice(0);
@@ -1104,6 +1146,15 @@ function resetObservationCapture({ keepReplayStop = false } = {}) {
   scrubbed = false;
   scrubTick = null;
   scrubRenderDirty = false;
+  updateTimelineBounds();
+  syncCountMetrics();
+  updateMetricsNode();
+}
+
+function resetObservationCapture({ keepReplayStop = false } = {}) {
+  stopFixturePlayback();
+  clearTimelineUi();
+  maxObservedTick = null;
   if (!keepReplayStop) replayStopTick = null;
   clearLiveAudioActivity();
   paintBlackFrame();
@@ -1120,25 +1171,35 @@ function engineKind() {
 
 function updateActionStates() {
   updateSessionIndicators();
-  bootButton.disabled = replayBusy;
-  resetButton.disabled = replayBusy || !sessionHasImage;
-  stopButton.disabled = replayBusy || !powerOn;
-  replayScenarioButton.disabled = replayBusy;
+  bootButton.disabled = bootBusy || replayBusy;
+  resetButton.disabled = bootBusy || replayBusy || !sessionHasImage;
+  stopButton.disabled = bootBusy || replayBusy || !powerOn;
+  replayScenarioButton.disabled = bootBusy || replayBusy;
+  timelineRecordButton.disabled = bootBusy || replayBusy || !powerOn;
+  timelineRecordButton.textContent = session?.getRecording?.()?.active === true ? 'Stop Recording' : 'Start Recording';
   liveFmMicCheckbox.disabled = replayBusy || engineKind() !== 'wasm';
   updateMicButtons();
   updateTransmitEditorState();
 }
 
 function wireAdapterObservationUi(rawAdapter) {
-  rawAdapter.onInput(observeInput);
-  rawAdapter.onRegister(observeRegister);
-  rawAdapter.onFrame(observeFrame);
+  rawAdapter.onInput(event => {
+    if (adapter === rawAdapter) observeInput(event);
+  });
+  rawAdapter.onRegister(event => {
+    if (adapter === rawAdapter) observeRegister(event);
+  });
+  rawAdapter.onFrame(event => {
+    if (adapter === rawAdapter) observeFrame(event);
+  });
   rawAdapter.onStatus(message => {
+    if (adapter !== rawAdapter) return;
     metrics.status = typeof message === 'string' ? message : String(message);
     statusNode.textContent = metrics.status;
     scheduleUiRefresh();
   });
   rawAdapter.onError(message => {
+    if (adapter !== rawAdapter) return;
     metrics.errorCount += 1;
     metrics.lastError = typeof message === 'string' ? message : String(message);
     statusNode.textContent = `error: ${metrics.lastError}`;
@@ -1148,12 +1209,9 @@ function wireAdapterObservationUi(rawAdapter) {
     scheduleUiRefresh();
   });
   rawAdapter.onExit(payload => {
+    if (adapter !== rawAdapter) return;
     metrics.lastExitCode = payload?.code ?? null;
-    if (payload?.forced === true) {
-      // A forced close belongs to the superseded boot. Clear any late events
-      // from it without discarding the replacement replay's stop-tick range.
-      resetObservationCapture({ keepReplayStop: true });
-    } else {
+    if (payload?.forced !== true) {
       powerOn = false;
       bootedLiveFmMic = false;
       trackLiveMicStatus(false);
@@ -1167,7 +1225,7 @@ function wireAdapterObservationUi(rawAdapter) {
 function createSession(kind) {
   const rawAdapter = kind === 'native' ? createUv008NativeSession() : createUv008Session();
   adapter = rawAdapter;
-  const simulatorSession = createSimulatorSession(rawAdapter);
+  const simulatorSession = createSimulatorSession(rawAdapter, { interactiveRecording: true });
   wireAdapterObservationUi(rawAdapter);
   return simulatorSession;
 }
@@ -1244,16 +1302,18 @@ async function bootFromReset() {
     statusNode.textContent = 'select a firmware image first';
     return;
   }
-  bootButton.disabled = true;
+  if (bootBusy || replayBusy) return;
+  bootBusy = true;
+  updateActionStates();
   releaseAllPhysicalControls();
   statusNode.textContent = 'booting...';
   try {
     await disableMicrophone('reboot');
-    resetObservationCapture();
     bootedLiveFmMic = engineKind() === 'wasm' && liveFmMicCheckbox.checked;
     const bootResult = session.boot(bytes, bootedLiveFmMic
       ? { liveFmMic: true, icountShift: 4, paced: true }
       : {});
+    resetObservationCapture();
     if (bootResult && typeof bootResult.then === 'function') await bootResult;
     powerOn = true;
     trackLiveMicStatus(bootedLiveFmMic);
@@ -1265,21 +1325,33 @@ async function bootFromReset() {
     trackLiveMicStatus(false);
     statusNode.textContent = `error: ${error.message}`;
   } finally {
+    bootBusy = false;
     updateActionStates();
   }
 }
 
-function resetPower() {
-  if (!session || !sessionHasImage) return;
-  releaseAllPhysicalControls();
-  void disableMicrophone('reset');
-  pttLocalHeld = false;
-  cutOffLocalTransmitAudio();
-  resetObservationCapture();
-  session.reset();
-  powerOn = true;
-  statusNode.textContent = 'reset requested';
+async function resetPower() {
+  if (!session || !sessionHasImage || bootBusy || replayBusy) return;
+  bootBusy = true;
   updateActionStates();
+  releaseAllPhysicalControls();
+  try {
+    await disableMicrophone('reset');
+    pttLocalHeld = false;
+    cutOffLocalTransmitAudio();
+    const resetResult = session.reset();
+    resetObservationCapture();
+    powerOn = true;
+    statusNode.textContent = 'reset requested';
+    if (resetResult && typeof resetResult.then === 'function') await resetResult;
+  } catch (error) {
+    metrics.errorCount += 1;
+    metrics.lastError = error.message;
+    statusNode.textContent = `error: ${error.message}`;
+  } finally {
+    bootBusy = false;
+    updateActionStates();
+  }
 }
 
 function stopPower() {
@@ -1462,35 +1534,6 @@ for (const [buttonId, fixtureName, label] of [
   });
 }
 
-saveScenarioButton.addEventListener('click', () => {
-  if (!session) return;
-  try {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const json = session.exportScenarioJson(`uv008-recorded-${stamp}`);
-    const exported = JSON.parse(json);
-    // Kept as a small diagnostic/test hook in addition to the real download.
-    globalThis.m04LastExportedScenarioJson = json;
-    metrics.exportedScenario = {
-      schemaVersion: exported.schemaVersion,
-      inputCount: exported.inputs.length,
-      stopTickMs: exported.stopTickMs,
-    };
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `uv008-recorded-${stamp}.json`;
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    scenarioStatusNode.textContent = `saved recorded scenario (${exported.inputs.length} input(s))`;
-    updateMetricsNode();
-  } catch (error) {
-    scenarioStatusNode.textContent = `export error: ${error.message}`;
-  }
-});
-
 async function ensureSessionPrimedWithSelectedImage() {
   const file = imageInput.files?.[0] ?? null;
   if (sessionHasImage && sessionFirmwareFile === file) return;
@@ -1566,6 +1609,9 @@ replayScenarioButton.addEventListener('click', async () => {
 
 function scrubToTick(tick) {
   if (!session || !Number.isSafeInteger(tick) || tick < 0) return;
+  const { minimum, maximum } = timelineBounds();
+  if (maximum <= minimum) return;
+  tick = Math.min(maximum, Math.max(minimum, tick));
   scrubbed = true;
   scrubTick = tick;
   scrubRenderDirty = true;
@@ -1585,13 +1631,36 @@ timelineEventsNode.addEventListener('click', event => {
   scrubToTick(Number(item.dataset.tickMs));
 });
 
-timelineLiveButton.addEventListener('click', () => {
+function goLive() {
   scrubbed = false;
   scrubTick = null;
   scrubRenderDirty = false;
   const frame = session?.getFrame();
   if (frame?.rgb565) renderFrameToCanvas(frame);
   renderLiveState();
+  updateTimelineBounds();
+  syncCountMetrics();
+  updateMetricsNode();
+}
+
+timelineLiveButton.addEventListener('click', goLive);
+
+timelineRecordButton.addEventListener('click', () => {
+  if (!session || bootBusy || replayBusy || !powerOn) return;
+  try {
+    if (session.getRecording()?.active === true) {
+      session.stopRecording();
+    } else {
+      session.startRecording();
+      clearTimelineUi();
+      goLive();
+    }
+  } catch (error) {
+    metrics.errorCount += 1;
+    metrics.lastError = error.message;
+    statusNode.textContent = `error: ${error.message}`;
+  }
+  updateActionStates();
   updateTimelineBounds();
   syncCountMetrics();
   updateMetricsNode();
@@ -1606,7 +1675,9 @@ engineSelect.addEventListener('change', () => {
 bootButton.addEventListener('click', () => {
   void bootFromReset();
 });
-resetButton.addEventListener('click', resetPower);
+resetButton.addEventListener('click', () => {
+  void resetPower();
+});
 stopButton.addEventListener('click', stopPower);
 
 imageInput.addEventListener('change', () => {

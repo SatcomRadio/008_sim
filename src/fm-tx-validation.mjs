@@ -5,6 +5,8 @@ import {
 
 export const FM_TX_PROFILE = 'uv008-v9.6-control-v1';
 export const FM_TX_IMAGE_SHA256 = 'dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e';
+export const P02_FM_TX_PROFILE = 'uv008-p02-native-fm-tx-v1';
+export const P02_FM_TX_IMAGE_SHA256 = '6506703e833fc3af2f03893304e5a37713426cdeca4c8d7a254baddecef2f047';
 export const FM_TX_SCENARIO_VERSION = 'uv008.scenario.v3';
 export const FM_TX_BOARD_LIMIT = 4096;
 
@@ -28,6 +30,11 @@ const CASES = Object.freeze({
 const SEED_HASHES = Object.freeze({
   valid: '6a9c3b1c46032dc0085d3b06e74a28c266720866f5bc2ae1e009e7f4621ba6fa',
   'bad-primary-tag': '712b7800913a4134a738c7e84411bbfda0e8a8afc9d70a519d4cb69dbaf4a947',
+  erased: null,
+});
+const P02_SEED_HASHES = Object.freeze({
+  valid: '9c1ffc51ea3440448bf61a40dc8b88862c2af553304d4021dd2c4abed057cfbf',
+  'bad-primary-tag': '2158c5614c727283ffe56c6c2ec8c8c1f76bdee5ae18cf5e1f4b5bfff6acc539',
   erased: null,
 });
 const TONE_HASH = '75f4ee11fc355056f3b39e1697e5422f435af524404c65b2f625c881a9c7f04f';
@@ -77,7 +84,8 @@ export function boardValidationStop(caseId) {
   return ANALOG_CASES.test(caseId) ? ANALOG_STOP : STOP;
 }
 
-export function makeBoardBootFixture(caseId) {
+export function makeBoardBootFixture(caseId, profile = FM_TX_PROFILE) {
+  if (profile !== FM_TX_PROFILE) return makeFmTxBootFixture(caseId, profile);
   if (isM17TxCase(caseId)) {
     return { profile: FM_TX_PROFILE, m17Tx: true, mic: makeM17TxFixture(), flash: calibrationSeed('valid') };
   }
@@ -150,7 +158,43 @@ function calibrationSeed(kind) {
   return seed;
 }
 
-export function makeFmTxBootFixture(caseId) {
+function p02CalibrationSeed(kind) {
+  if (kind === 'erased') return null;
+  const sector = new Uint8Array(4096).fill(0xff);
+  sector[0x016] = 100; // oscillator tune
+  sector.set([64, 64, 64, 64, 64, 128, 128, 128], 0x017); // UHF bias and deviation
+  new DataView(sector.buffer).setUint16(0x027, 484, true);
+  sector.set([80, 80, 80, 80, 80, 96, 96, 96, 96, 96, 112, 112, 112, 112, 112], 0x040);
+  sector.set(sector.subarray(0x017, 0x01f), 0x0a6); // VHF bias and deviation
+  sector.set(sector.subarray(0x040, 0x04f), 0x0d0); // VHF drive
+  sector.set([10, 30], 0x20a); // receive levels
+  for (const [offset, points] of [[0x300, [400, 415, 430, 445, 460]], [0x328, [135, 145, 155, 165, 175]]]) {
+    points.forEach((mhz, index) => {
+      const bcd = Number.parseInt(String(mhz * 100000), 16);
+      const view = new DataView(sector.buffer);
+      view.setUint32(offset + index * 4, bcd, true);
+      view.setUint32(offset + 20 + index * 4, bcd, true); // duplicate for TX points
+    });
+  }
+  sector[0xfff] = kind === 'bad-primary-tag' ? 0x03 : 0x02;
+  const seed = new Uint8Array(12 + 8 + sector.length + 8 + 16);
+  seed.set(new TextEncoder().encode('UV8FSEED'));
+  const view = new DataView(seed.buffer);
+  view.setUint32(8, 2, true);
+  view.setUint32(12, 0x1000, true);
+  view.setUint32(16, sector.length, true);
+  seed.set(sector, 20);
+  const next = 20 + sector.length;
+  view.setUint32(next, 0x706150, true);
+  view.setUint32(next + 4, 16, true);
+  view.setUint32(next + 8, 0x4c414346, true); // FCAL
+  view.setInt32(next + 12, 4722, true); // nominal 144 MHz + 68 units of 10 Hz
+  seed.fill(0xff, next + 16);
+  return seed;
+}
+
+export function makeFmTxBootFixture(caseId, profile = FM_TX_PROFILE) {
+  if (profile !== FM_TX_PROFILE && profile !== P02_FM_TX_PROFILE) throw new Error('Unknown FM TX profile');
   if (!Object.hasOwn(CASES, caseId)) throw new Error('Unknown FM TX fixture case');
   const mic = new Uint8Array(16 + (END - START) * 16);
   mic.set(new TextEncoder().encode('UV8MIC01'));
@@ -161,7 +205,8 @@ export function makeFmTxBootFixture(caseId) {
     const cycle = TONE[Number(tick >= SPLIT) ^ Number(caseId === 'wrong-tone')];
     cycle.forEach((sample, index) => view.setInt16(16 + (tick - START) * 16 + index * 2, sample, true));
   }
-  return { profile: FM_TX_PROFILE, mic, flash: calibrationSeed(CASES[caseId]) };
+  const makeSeed = profile === P02_FM_TX_PROFILE ? p02CalibrationSeed : calibrationSeed;
+  return { profile, mic, flash: makeSeed(CASES[caseId]) };
 }
 
 const CONTROLS = Object.freeze([
@@ -172,18 +217,25 @@ const CONTROLS = Object.freeze([
 ]);
 
 export function validateFmTxScenario(scenario) {
-  const { caseId } = scenario.validation ?? {};
+  const { caseId, profile } = scenario.validation ?? {};
+  const candidate = profile === P02_FM_TX_PROFILE;
   const analogCase = ANALOG_CASES.exec(caseId);
   const digital = isM17RxCase(caseId) || isM17TxCase(caseId);
-  if (scenario.validation?.profile !== FM_TX_PROFILE || (!digital && !analogCase && !Object.hasOwn(CASES, caseId)) ||
+  const accepted = candidate ? Object.hasOwn(CASES, caseId)
+    : profile === FM_TX_PROFILE && (digital || analogCase || Object.hasOwn(CASES, caseId));
+  if (!accepted ||
       Object.keys(scenario.validation).length !== 2) {
     throw new Error('Invalid FM TX validation profile or fixture case');
   }
-  if (scenario.firmwareRef.expectedSha256?.toLowerCase() !== FM_TX_IMAGE_SHA256 ||
+  const expectedImage = candidate ? P02_FM_TX_IMAGE_SHA256 : FM_TX_IMAGE_SHA256;
+  if (scenario.firmwareRef.expectedSha256?.toLowerCase() !== expectedImage ||
       scenario.stopTickMs !== boardValidationStop(caseId) || scenario.tx !== undefined) {
     throw new Error('Board validation requires the pinned image and stop tick, and no legacy tx settings');
   }
-  const expected = digital
+  // P02 boots directly to its VFO with the RF present; MENU/OK would open a menu.
+  const expected = candidate
+    ? (caseId === 'idle' ? [] : CONTROLS.slice(2))
+    : digital
     ? [[3000, 'MENU_OK', true], [3130, 'MENU_OK', false], ...AM_CONTROLS.slice(0, 12),
       [5900, 'LEFT', true], [6850, 'LEFT', false], ...AM_CONTROLS.slice(-2),
       ...(caseId === 'm17-tx-tone' ? [[M17_TX_PRESS, 'PTT', true], [M17_TX_RELEASE, 'PTT', false]] : [])]
@@ -240,13 +292,19 @@ export function parseFmTxBoardLine(line) {
   return null;
 }
 
-export function assessFmTx(caseId, board, canonical, { throughTickMs = STOP, finished = false, overflow = false } = {}) {
+export function assessFmTx(caseId, board, canonical, {
+  throughTickMs = STOP, finished = false, overflow = false, profile = FM_TX_PROFILE,
+} = {}) {
+  if (profile !== FM_TX_PROFILE && profile !== P02_FM_TX_PROFILE) throw new Error('Unknown FM TX profile');
+  const candidate = profile === P02_FM_TX_PROFILE;
+  const seedHashes = candidate ? P02_SEED_HASHES : SEED_HASHES;
+  const refusalFrame = candidate ? '212c0fee' : '5f464762';
   const result = {
     schemaVersion: 'uv008.fm-tx-validation.v1',
-    profile: FM_TX_PROFILE,
-    imageSha256: FM_TX_IMAGE_SHA256,
+    profile,
+    imageSha256: candidate ? P02_FM_TX_IMAGE_SHA256 : FM_TX_IMAGE_SHA256,
     caseId,
-    seedSha256: SEED_HASHES[CASES[caseId]],
+    seedSha256: seedHashes[CASES[caseId]],
     oracle: 'uv008-ideal-modulation-tone-v1',
     stimulusSha256: caseId === 'wrong-tone' ? WRONG_TONE_HASH : TONE_HASH,
     referenceStimulusSha256: TONE_HASH,
@@ -340,7 +398,7 @@ export function assessFmTx(caseId, board, canonical, { throughTickMs = STOP, fin
   if (!seq || !idleRx) fail('missing-firmware-rx-initialization', PRESS);
   if (negative) {
     if (caseId !== 'idle' && !canonical.some(event => event.type === 'frame' &&
-        event.tickMs >= PRESS && event.tickMs < RELEASE && event.fbHash === '5f464762')) {
+        event.tickMs >= PRESS && event.tickMs < RELEASE && event.fbHash === refusalFrame)) {
       fail('firmware-calibration-refusal-frame', RELEASE);
     }
   } else if (result.enableTickMs === null) {
@@ -361,6 +419,10 @@ export function assessFmTx(caseId, board, canonical, { throughTickMs = STOP, fin
 }
 
 export function assessBoardValidation(caseId, board, canonical, options) {
+  if (options?.profile === P02_FM_TX_PROFILE) {
+    if (!Object.hasOwn(CASES, caseId)) throw new Error('P02 only supports FM TX');
+    return assessFmTx(caseId, board, canonical, options);
+  }
   if (isM17TxCase(caseId)) {
     return { ...assessM17Tx(caseId, board, options), profile: FM_TX_PROFILE,
       imageSha256: FM_TX_IMAGE_SHA256, seedSha256: SEED_HASHES.valid };

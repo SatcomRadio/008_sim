@@ -77,7 +77,7 @@ Open `docs/index.html` through a static or local server described in the [build 
 
 The operator panel and replay workbench share one timeline. They stack below 840 CSS pixels. Hold any of the 18 matrix keys, PTT, SK1, SK2 or TOP with a pointer or focus it and hold Space or Enter. Releasing the key or losing focus ends the hold. Click-only assistive activation cannot sustain PTT; use keyboard pass-through. A PTT request does not establish firmware TX. Rotary steps and volume use ordinary buttons and a slider.
 
-Use **Timeline** to select an event or scrub to a tick, and **Live** to return to the latest observations. The LCD reports frame hash and time, not a transcription of firmware pixels. **Firmware capture** shows validation results; **Legacy PTT preview** contains the separate modeled waterfall and audio lane. **Diagnostics** expands the raw metrics.
+Use **Timeline** to select an event or scrub to a tick, and **Live** to return to the latest observations. Interactive browser recording is off by default: live input, register, and frame observations still update the current controls, registers, LCD, and tick, but are not retained as timeline history. **Start Recording** deliberately replaces any prior interval and captures only observations delivered after that start; **Stop Recording** freezes the interval for inspection. The recording baseline is the live snapshot at start, so scrubbing inside the interval can reconstruct the controls, registers, and frame current at that boundary, but there is no input backfill while recording is off and no browser export of the interval as a replay-from-reset scenario. Explicit scenario replay still captures its deterministic run from reset independently of interactive recording. The LCD reports frame hash and time, not a transcription of firmware pixels. **Firmware capture** shows validation results; **Legacy PTT preview** contains the separate modeled waterfall and audio lane. **Diagnostics** expands the raw metrics.
 
 In static mode the Wasm engine runs entirely in the browser. In local development mode with a native M02 executable, the Native QEMU engine streams frames and accepts input through the loopback API. Resetting either engine boots the last locally selected image again.
 
@@ -225,6 +225,15 @@ The opt-in `uv008.scenario.v3` fixture checks the exact OpenDMR UV008 v9.6 image
 node cli.mjs uv008 replay --image "$UV008_FIRMWARE_IMAGE" \
   --scenario fixtures/m05/fm-tx-tone.json --engine native --speed accelerated --icount-shift 4
 ```
+
+For the P02 native UV008 firmware path, pin the exact candidate image and run the native Node replay only:
+
+```sh
+node cli.mjs uv008 replay --image /path/to/opendmr.bin \
+  --scenario fixtures/p02/fm-tx-tone.json --engine native --speed accelerated --icount-shift 4
+```
+
+That firmware boots directly to the VFO without the old startup RF notice, so its P02 fixture intentionally starts with PTT only. The qualification is native Node CLI/MCP replay, not Wasm or browser interactive use.
 
 At shift 4, native and Node Wasm FM TX replay matched at both speeds. The pinned FM RX and AM RX fixtures (`fixtures/m05/fm-rx-tone.json` and `fixtures/m05/am-rx-tone.json`) score separate ideal speaker routes with known tones, detuned controls, and altered input. These fixtures do not measure receiver sensitivity. In Firefox, select the local firmware file, load a firmware fixture, then click **Replay Scenario**. Fixture replay does not request microphone permission. Scrubbing shows fixture capture and, for FM TX, the firmware-observed center frequency; occupied bandwidth and power are not displayed. CLI `inspect` and MCP `uv008_get_timeline` expose the same tick-bounded validation separately from canonical input/register/frame events.
 

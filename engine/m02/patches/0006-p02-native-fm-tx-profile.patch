@@ -1,0 +1,43 @@
+--- a/hw/csky/m02-uv008.c
++++ b/hw/csky/m02-uv008.c
+@@ -2744,8 +2744,9 @@
+     ssize_t image_len = -1;
+ #ifndef __EMSCRIPTEN__
+     const char *profile = getenv("UV008_TRX_PROFILE");
++    const bool p02_profile = g_strcmp0(profile, "uv008-p02-native-fm-tx-v1") == 0;
+ 
+-    if (profile && strcmp(profile, "uv008-v9.6-control-v1") != 0) {
++    if (profile && strcmp(profile, "uv008-v9.6-control-v1") != 0 && !p02_profile) {
+         error_report("unsupported UV008 transceiver profile: %s", profile);
+         exit(EXIT_FAILURE);
+     }
+@@ -2755,6 +2756,10 @@
+     fixture->m17_rx_path = g_getenv("UV008_M17_RX_PATH");
+     fixture->m17_tx_fixture = g_getenv("UV008_M17_TX") &&
+         strcmp(g_getenv("UV008_M17_TX"), "1") == 0;
++    if (p02_profile && (fixture->analog_fixture_path || fixture->m17_rx_path || fixture->m17_tx_fixture)) {
++        error_report("P02 profile only supports native FM TX");
++        exit(EXIT_FAILURE);
++    }
+     if (fixture->mic_fixture_path && !fixture->trx_present) {
+         error_report("UV008 microphone fixture requires the control profile");
+         exit(EXIT_FAILURE);
+@@ -2904,8 +2909,16 @@
+         g_autofree gchar *hash = image ? g_compute_checksum_for_data(
+             G_CHECKSUM_SHA256, image, image_len) : NULL;
+ 
+-        if (g_strcmp0(hash, "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e")) {
+-            error_report("unsupported firmware for uv008-v9.6-control-v1");
++        const char *expected_hash = "dc8ecb2d8e7ab025214c73a5e9eaffcc9d12e29c3ea1f3066d59584b8baf864e";
++        const char *expected_profile = "uv008-v9.6-control-v1";
++#ifndef __EMSCRIPTEN__
++        if (p02_profile) {
++            expected_hash = "6506703e833fc3af2f03893304e5a37713426cdeca4c8d7a254baddecef2f047";
++            expected_profile = profile;
++        }
++#endif
++        if (g_strcmp0(hash, expected_hash)) {
++            error_report("unsupported firmware for %s", expected_profile);
+             exit(EXIT_FAILURE);
+         }
+     }

@@ -385,7 +385,7 @@ function validateAdapter(adapter) {
 /**
  * Create a stateful simulator session around a concrete engine adapter.
  */
-export function createSimulatorSession(adapter) {
+export function createSimulatorSession(adapter, { interactiveRecording = false } = {}) {
   validateAdapter(adapter);
 
   let destroyed = false;
@@ -401,6 +401,11 @@ export function createSimulatorSession(adapter) {
   let errorLog = [];
   let lastExit = null;
   let replayState = null;
+  let recording = null;
+  let latestFrame = null;
+  const latestRegisters = new Map();
+  let recordingBaseline = null;
+  let pendingLiveState = null;
   const frameDataByHash = new Map();
   let liveTransmitConfig = null;
   let transmitConfig = null;
@@ -412,6 +417,7 @@ export function createSimulatorSession(adapter) {
   let transmitTransitions = [];
   let transmitBursts = [];
   let validationCase = null;
+  let validationProfile = null;
   let validationBoard = [];
   let validationOverflow = false;
   let validationFinished = false;
@@ -432,23 +438,46 @@ export function createSimulatorSession(adapter) {
     }
   }
 
-  function recordTimelineEvent(event) {
+  function captureEnabled() {
+    return !interactiveRecording || replayState !== null || recording?.active === true;
+  }
+
+  function updateLatestObservation(event) {
     if (event.type === 'frame') {
-      event.frameIndex = frames.length;
-      if (event.rgb565 && event.fbHash) {
-        const key = `${event.fbHash}:${event.rgb565.byteLength}`;
-        const existing = frameDataByHash.get(key);
-        if (existing && bytesEqual(existing, event.rgb565)) {
-          event.rgb565 = existing;
-        } else if (!existing) {
-          frameDataByHash.set(key, event.rgb565);
-        }
+      if (!latestFrame || !Number.isInteger(latestFrame.tickMs) || !Number.isInteger(event.tickMs) ||
+          compareTimelineEvents(event, latestFrame) >= 0) {
+        latestFrame = event;
       }
-      frames.push(event);
+      return;
     }
-    timelineEvents.push(event);
+    if (event.type !== 'register' || !event.regName) return;
+    const previous = latestRegisters.get(event.regName);
+    if (!previous || !Number.isInteger(previous.tickMs) || !Number.isInteger(event.tickMs) ||
+        compareTimelineEvents(event, previous) >= 0) {
+      latestRegisters.set(event.regName, event);
+    }
+  }
+
+  function recordTimelineEvent(event) {
     if (Number.isInteger(event.tickMs)) {
       latestVirtualTick = latestVirtualTick === null ? event.tickMs : Math.max(latestVirtualTick, event.tickMs);
+    }
+    updateLatestObservation(event);
+    if (captureEnabled()) {
+      if (event.type === 'frame') {
+        event.frameIndex = frames.length;
+        if (event.rgb565 && event.fbHash) {
+          const key = `${event.fbHash}:${event.rgb565.byteLength}`;
+          const existing = frameDataByHash.get(key);
+          if (existing && bytesEqual(existing, event.rgb565)) {
+            event.rgb565 = existing;
+          } else if (!existing) {
+            frameDataByHash.set(key, event.rgb565);
+          }
+        }
+        frames.push(event);
+      }
+      timelineEvents.push(event);
     }
     notifyReplayEvent(event);
     return event;
@@ -457,6 +486,13 @@ export function createSimulatorSession(adapter) {
   function reconcileInputEcho(event) {
     const echoState = stateFromInputEvent(event);
     lastEngineInputState = { ...echoState };
+    if (interactiveRecording) {
+      if (!pendingLiveState || sameInputState(pendingLiveState, echoState)) {
+        pendingLiveState = null;
+        controlState = { ...echoState };
+      }
+      return;
+    }
     const matchIndex = pendingEchoes.findIndex(record => sameInputState(record.stateAfter, echoState));
     if (matchIndex !== -1) {
       const [matched] = pendingEchoes.splice(matchIndex, 1);
@@ -516,6 +552,23 @@ export function createSimulatorSession(adapter) {
     if (!transmitConfig) return;
     if (pressed === transmitPttActive) return;
     transmitPttActive = pressed;
+    if (interactiveRecording && transmitConfigSource === TRANSMIT_CONFIG_LIVE) {
+      transmitTransitions = [];
+      transmitBursts = [];
+      if (!pressed) return;
+      transmitTransitions.push({
+        tickMs: event.tickMs,
+        inputSeq: integerOrNull(event.seq),
+        active: true,
+      });
+      transmitBursts.push({
+        startTickMs: event.tickMs,
+        startInputSeq: integerOrNull(event.seq),
+        config: copyTransmitConfig(transmitConfig),
+        endTickMs: undefined,
+      });
+      return;
+    }
     transmitTransitions.push({
       tickMs: event.tickMs,
       inputSeq: integerOrNull(event.seq),
@@ -630,10 +683,19 @@ export function createSimulatorSession(adapter) {
     };
   }
 
-  function clearBootState() {
+  function clearTimeline() {
     timelineEvents = [];
     frames = [];
     frameDataByHash.clear();
+  }
+
+  function clearBootState() {
+    clearTimeline();
+    recording = null;
+    latestFrame = null;
+    latestRegisters.clear();
+    recordingBaseline = null;
+    pendingLiveState = null;
     liveInputs = [];
     pendingEchoes = [];
     latestVirtualTick = null;
@@ -703,8 +765,10 @@ export function createSimulatorSession(adapter) {
   }
 
   function handleExit(payload) {
+    if (destroyed) return;
     lastExit = typeof payload === 'number' ? { type: 'exited', code: payload } : payload;
     if (!replayState) {
+      if (lastExit?.forced !== true && interactiveRecording && recording?.active === true) stopRecording();
       // Live engine end is a hard TX lifecycle boundary. Canonical M04 input/
       // register/frame history is retained for diagnosis, but modeled TX and
       // any host-audio activity must not remain active or invent an end tick.
@@ -750,6 +814,39 @@ export function createSimulatorSession(adapter) {
   });
   adapter.onExit(handleExit);
 
+  function startRecording() {
+    ensureAlive();
+    if (!interactiveRecording) throw new Error('Interactive recording is not enabled for this session');
+    if (replayState) throw new Error('Cannot start browser recording while a scenario replay is active');
+    if (recording?.active === true) throw new Error('Browser recording is already active');
+    clearTimeline();
+    recording = {
+      active: true,
+      startTickMs: latestVirtualTick ?? 0,
+      endTickMs: null,
+    };
+    recordingBaseline = {
+      frame: latestFrame,
+      registers: new Map(latestRegisters),
+      controls: { ...lastEngineInputState },
+    };
+    return { ...recording };
+  }
+
+  function stopRecording() {
+    ensureAlive();
+    if (!interactiveRecording) throw new Error('Interactive recording is not enabled for this session');
+    if (!recording) throw new Error('No browser recording has been started');
+    if (recording.active === true) {
+      recording = {
+        ...recording,
+        active: false,
+        endTickMs: latestVirtualTick ?? recording.startTickMs,
+      };
+    }
+    return { ...recording };
+  }
+
   function startBoot(imageBytes, options = {}) {
     ensureAlive();
     const stored = copyBytes(imageBytes);
@@ -761,6 +858,7 @@ export function createSimulatorSession(adapter) {
 
   function boot(imageBytes, options = {}) {
     validationCase = null;
+    validationProfile = null;
     setTransmitSessionConfig(liveTransmitConfig, TRANSMIT_CONFIG_LIVE, null);
     return startBoot(imageBytes, options);
   }
@@ -769,6 +867,7 @@ export function createSimulatorSession(adapter) {
     ensureAlive();
     const wasValidation = validationCase !== null;
     validationCase = null;
+    validationProfile = null;
     setTransmitSessionConfig(liveTransmitConfig, TRANSMIT_CONFIG_LIVE, null);
     clearBootState();
     if (wasValidation && lastImageBytes) return startBoot(new Uint8Array(lastImageBytes));
@@ -830,22 +929,32 @@ export function createSimulatorSession(adapter) {
     }
 
     const previous = { ...controlState };
+    const previousPendingLiveState = pendingLiveState ? { ...pendingLiveState } : null;
     record.stateAfter = { ...next };
     controlState = next;
-    liveInputs.push(record);
-    if (stateChanging) {
-      pendingEchoes.push(record);
+    if (interactiveRecording) {
+      if (stateChanging) {
+        pendingLiveState = { ...next };
+      } else {
+        record.tickMs = latestVirtualTick;
+      }
     } else {
-      // Rewriting an unchanged input file cannot produce an applied-state echo.
-      // Use the newest tick already established by the engine if there is one;
-      // otherwise the action is genuinely unechoed and remains null.
-      record.tickMs = latestVirtualTick;
+      liveInputs.push(record);
+      if (stateChanging) {
+        pendingEchoes.push(record);
+      } else {
+        // Rewriting an unchanged input file cannot produce an applied-state echo.
+        // Use the newest tick already established by the engine if there is one;
+        // otherwise the action is genuinely unechoed and remains null.
+        record.tickMs = latestVirtualTick;
+      }
     }
 
     try {
       adapter.setInput({ ...next });
     } catch (error) {
       controlState = previous;
+      pendingLiveState = previousPendingLiveState;
       liveInputs = liveInputs.filter(item => item !== record);
       pendingEchoes = pendingEchoes.filter(item => item !== record);
       throw error;
@@ -882,6 +991,7 @@ export function createSimulatorSession(adapter) {
     return { ...assessBoardValidation(validationCase, observations, timelineEvents, {
       throughTickMs: tickMs, finished: validationFinished && tickMs === stop,
       overflow: validationOverflow,
+      profile: validationProfile,
     }), observations: observations.map(event => ({ ...event })) };
   }
 
@@ -909,6 +1019,15 @@ export function createSimulatorSession(adapter) {
     };
   }
 
+  function applyRegisterObservation(values, observed, event) {
+    values.set(event.regName, uint32(event.newValue));
+    observed.set(event.regName, {
+      observed: true,
+      lastTickMs: Number.isInteger(event.tickMs) ? event.tickMs : null,
+      lastSeq: Number.isInteger(event.seq) ? event.seq : null,
+    });
+  }
+
   function getRegisters(atTickMs = undefined) {
     if (atTickMs !== undefined) validateTick(atTickMs, 'atTickMs');
     const targetTick = atTickMs ?? latestVirtualTick;
@@ -919,17 +1038,22 @@ export function createSimulatorSession(adapter) {
       observed.set(name, { observed: false, lastTickMs: null, lastSeq: null });
     }
 
-    const relevant = timelineEvents
-      .filter(event => event.type === 'register' && values.has(event.regName))
-      .filter(event => Number.isInteger(event.tickMs) && (targetTick === null || event.tickMs <= targetTick))
-      .sort(compareTimelineEvents);
-    for (const event of relevant) {
-      values.set(event.regName, uint32(event.newValue));
-      observed.set(event.regName, {
-        observed: true,
-        lastTickMs: event.tickMs,
-        lastSeq: event.seq,
-      });
+    if (interactiveRecording && atTickMs === undefined) {
+      for (const [name, event] of latestRegisters) {
+        if (values.has(name)) applyRegisterObservation(values, observed, event);
+      }
+    } else {
+      if (interactiveRecording && recordingBaseline &&
+          targetTick !== null && targetTick >= recording?.startTickMs) {
+        for (const [name, event] of recordingBaseline.registers) {
+          if (values.has(name)) applyRegisterObservation(values, observed, event);
+        }
+      }
+      const relevant = timelineEvents
+        .filter(event => event.type === 'register' && values.has(event.regName))
+        .filter(event => Number.isInteger(event.tickMs) && (targetTick === null || event.tickMs <= targetTick))
+        .sort(compareTimelineEvents);
+      for (const event of relevant) applyRegisterObservation(values, observed, event);
     }
 
     const registers = {};
@@ -991,9 +1115,16 @@ export function createSimulatorSession(adapter) {
 
   function getFrame(atTickMs = undefined) {
     if (atTickMs !== undefined) validateTick(atTickMs, 'atTickMs');
+    if (interactiveRecording && atTickMs === undefined) {
+      return latestFrame ? { ...latestFrame } : null;
+    }
     const targetTick = atTickMs ?? latestVirtualTick;
     if (targetTick === null) return null;
     let best = null;
+    if (interactiveRecording && recordingBaseline?.frame &&
+        targetTick >= recording?.startTickMs) {
+      best = recordingBaseline.frame;
+    }
     for (const frame of frames) {
       if (!Number.isInteger(frame.tickMs) || frame.tickMs > targetTick) continue;
       if (!best || compareTimelineEvents(frame, best) >= 0) best = frame;
@@ -1002,6 +1133,7 @@ export function createSimulatorSession(adapter) {
   }
 
   function exportScenario(name) {
+    if (interactiveRecording) throw new Error('Browser recordings are for inspection, not replay from reset');
     if (typeof name !== 'string' || name.length === 0) {
       throw new TypeError('exportScenario requires a non-empty scenario name');
     }
@@ -1065,6 +1197,7 @@ export function createSimulatorSession(adapter) {
     }
     const normalized = normalizeScenario(scenario);
     validationCase = normalized.schemaVersion === FM_TX_SCENARIO_VERSION ? normalized.validation.caseId : null;
+    validationProfile = validationCase ? normalized.validation.profile : null;
     const scheduleLines = scenarioToScheduleLines(normalized);
     const scheduleText = scheduleLines.length ? `${scheduleLines.join('\n')}\n` : '';
     const paced = speed === 'normal';
@@ -1103,7 +1236,7 @@ export function createSimulatorSession(adapter) {
         stopTickMs: normalized.stopTickMs,
         icountShift,
         paced,
-        ...(validationCase ? { fmTxCase: validationCase } : {}),
+        ...(validationCase ? { fmTxCase: validationCase, fmTxProfile: validationProfile } : {}),
       });
       if (bootResult && typeof bootResult.then === 'function') {
         bootResult.catch(error => failReplay(error));
@@ -1127,6 +1260,15 @@ export function createSimulatorSession(adapter) {
     getDecodedRegisters,
     getTimeline,
     getFrame,
+    startRecording,
+    stopRecording,
+    getRecording() {
+      return recording ? { ...recording } : null;
+    },
+    getObservationCaptureEnabled: captureEnabled,
+    getRecordingBaselineControls() {
+      return recordingBaseline ? { ...recordingBaseline.controls } : null;
+    },
     exportScenario,
     exportScenarioJson,
     getControlState() {
@@ -1151,7 +1293,9 @@ export function createSimulatorSession(adapter) {
         status: [...statusLog],
         errors: [...errorLog],
         lastExit,
-        pendingInputEchoes: pendingEchoes.length,
+        pendingInputEchoes: interactiveRecording ? Number(pendingLiveState !== null) : pendingEchoes.length,
+        retainedLiveInputs: liveInputs.length,
+        retainedFrameSnapshots: frames.length,
       };
     },
   };

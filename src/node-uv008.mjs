@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker as NodeWorker } from 'node:worker_threads';
-import { makeBoardBootFixture, parseFmTxBoardLine } from './fm-tx-validation.mjs';
+import { makeBoardBootFixture, P02_FM_TX_PROFILE, parseFmTxBoardLine } from './fm-tx-validation.mjs';
 
 /**
  * Node.js UV008 engine adapters for createSimulatorSession.
@@ -350,7 +350,7 @@ export function createNativeUv008Adapter({
     const image = normalizeImageBytes(imageBytes);
     const schedule = normalizeScheduleText(options.schedule);
     const stopTickMs = normalizeStopTick(options.stopTickMs);
-    const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase);
+    const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase, options.fmTxProfile);
     if (current) await terminateNativeRecord(current);
     if (destroyed) throw new Error('native UV008 adapter has been destroyed');
     try {
@@ -678,7 +678,8 @@ export function createWasmUv008Adapter({
     const image = normalizeImageBytes(imageBytes);
     const schedule = normalizeScheduleText(options.schedule);
     const stopTickMs = normalizeStopTick(options.stopTickMs);
-    const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase);
+    if (options.fmTxProfile === P02_FM_TX_PROFILE) throw new Error('P02 FM TX is only supported by native QEMU replay');
+    const fmTx = options.fmTxCase === undefined ? null : makeBoardBootFixture(options.fmTxCase, options.fmTxProfile);
     if (current) await terminateWasmRecord(current);
     if (destroyed) throw new Error('Wasm UV008 adapter has been destroyed');
 

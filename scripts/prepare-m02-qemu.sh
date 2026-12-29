@@ -45,6 +45,7 @@ patch0002="$board/patches/0002-m04-deterministic-clock-and-observations.patch"
 patch0003="$board/patches/0003-m05-flash-fixture-and-trx-control.patch"
 patch0004="$board/patches/0004-hrc7000-config-registers.patch"
 patch0005="$board/patches/0005-hrc7000-gpio-pwm.patch"
+patch0006="$board/patches/0006-p02-native-fm-tx-profile.patch"
 apply_patch_part "$patch0001" hw/csky/meson.build
 # Once a later board-C patch is present, 0001 can no longer be reverse-checked
 # against the final m02-uv008.c contents.  Treat the newest reverse check as
@@ -62,5 +63,6 @@ if ! git -C "$qemu" apply --reverse --check --include=hw/csky/m02-uv008.c "$patc
     fi
     apply_patch_part "$patch0005" hw/csky/m02-uv008.c
 fi
+apply_patch_part "$patch0006" hw/csky/m02-uv008.c
 apply_patch_part "$patch0002" accel/tcg/icount-common.c
 apply_patch_part "$patch0002" configs/meson/emscripten.txt

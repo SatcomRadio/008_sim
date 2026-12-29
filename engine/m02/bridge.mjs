@@ -1,4 +1,4 @@
-import { makeBoardBootFixture, parseFmTxBoardLine } from '../../src/fm-tx-validation.mjs';
+import { makeBoardBootFixture, P02_FM_TX_PROFILE, parseFmTxBoardLine } from '../../src/fm-tx-validation.mjs';
 
 function copyBytes(bytes) {
   if (bytes instanceof Uint8Array) return new Uint8Array(bytes);
@@ -254,6 +254,7 @@ export function createUv008Session({
 
   function boot(imageBytes, options = {}) {
     if (destroyed) throw new Error('UV008 Wasm session has been destroyed');
+    if (options.fmTxProfile === P02_FM_TX_PROFILE) throw new Error('P02 FM TX is only supported by the native Node replay runner');
     lastImage = copyBytes(imageBytes);
     lastBootOptions = { ...options };
     if (hasBooted || workerExited) restartWorker();
@@ -428,6 +429,7 @@ export function createUv008NativeSession({
 
   async function boot(imageBytes, options = {}) {
     if (destroyed) throw new Error('UV008 native session has been destroyed');
+    if (options.fmTxProfile === P02_FM_TX_PROFILE) throw new Error('P02 FM TX is only supported by the native Node replay runner');
     lastImage = copyBytes(imageBytes);
     lastBootOptions = { ...options };
     inputState = { keyMask: 0, buttonMask: 0, rotarySteps: 0, volume: 0 };

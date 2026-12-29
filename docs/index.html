@@ -94,7 +94,6 @@
         <h2 id="scenario-heading"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h9M3 12h7M3 18h7M15 10l7 5-7 5z"/></svg> Scenario &amp; replay</h2>
         <div class="panel-row">
           <label class="file">Scenario JSON<input id="scenario-file" type="file" accept=".json,application/json" title="Load a UV008 scenario JSON file"></label>
-          <button id="save-scenario" type="button">Save recorded scenario</button>
         </div>
         <h3>Firmware fixtures</h3>
         <div class="fixtures">
@@ -128,6 +127,8 @@
           <input id="timeline-scrub" type="range" min="0" max="0" step="1" value="0" disabled>
           <span id="timeline-tick">0 live</span>
           <button id="timeline-live" type="button" disabled>Live</button>
+          <button id="timeline-record" type="button" disabled>Start Recording</button>
+          <output id="timeline-recording-status" aria-live="polite">Recording off</output>
         </div>
         <a class="skip" href="#capture">Skip event list</a>
         <div role="group" id="timeline-events" aria-label="captured input, register, and frame events"></div>
